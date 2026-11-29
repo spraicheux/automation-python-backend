@@ -1775,6 +1775,46 @@ def _parcel_label(o: Dict[str, Any], lines: Optional[List[str]]) -> Optional[str
     return m.group(1).upper().replace(" ", "") if m else None
 
 
+_INCOTERM_PLACE_PAIR_RE = re.compile(
+    r"\b(EXW|FCA|FOB|CIF|CFR|CPT|CIP|DAP|DPU|DDP|FAS)\s+([A-Z][a-zA-Z\-]+)")
+
+
+def fix_disjunction_location(offers: List[Dict[str, Any]], source_text: str) -> int:
+    """An alternative-delivery offer names a DIFFERENT place per incoterm ("… EXW
+    Ghent; OR … DAP Lille"). Extraction runs vary: one mashes both into one location
+    ("Ghent OR Lille") on both legs, another could copy one place onto both — either
+    mis-keys the peer group (the DAP leg reads Ghent) and diverges between import
+    orders (Samuel 2026-11-29: Rowan W08 — order A "Ghent OR Lille", order B clean).
+    When the row's own source line states MULTIPLE distinct incoterm→place pairs (a
+    genuine alt-delivery line), pin each leg's location to the place paired with ITS
+    incoterm — deterministic, so every import order converges and the per-leg
+    stock-pool note reads correctly. Single-term rows (one pair) are left untouched."""
+    if not source_text:
+        return 0
+    lines = [l.strip() for l in str(source_text).splitlines() if l.strip()]
+    changed = 0
+    for o in offers:
+        inc = (o.get("incoterm") or "").upper().strip()
+        if not inc:
+            continue
+        ln = (_row_line_by_amount(o, lines) or _unique_source_line(o, lines)
+              or _source_line_for(o, lines))
+        if not ln:
+            continue
+        pairs = {m.group(1).upper(): m.group(2).strip()
+                 for m in _INCOTERM_PLACE_PAIR_RE.finditer(ln)}
+        # Only act on a true alt-delivery line (2+ distinct incoterm→place pairs)
+        # so an ordinary single-term row is never rewritten.
+        if len(pairs) < 2 or inc not in pairs:
+            continue
+        place = pairs[inc]
+        if place and place.lower() != (o.get("location") or "").strip().lower():
+            o["location"] = place
+            _mark(o)
+            changed += 1
+    return changed
+
+
 def _blank_quantity(o: Dict[str, Any]) -> None:
     for k in ("quantity_case", "quantity_bottles", "quantity_pallets",
               "quantity_ftl", "quantity_unit"):

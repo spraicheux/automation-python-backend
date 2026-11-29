@@ -3021,6 +3021,7 @@ def _reconcile_text_offer(offers: list, source_text: str, job_id: str) -> None:
     changed += _rec.capture_ftl_quantity(offers, src)
     changed += _rec.clear_unsourced_incoterm(offers, src)
     changed += _rec.clear_unsourced_custom_status(offers, src)
+    changed += _rec.fix_disjunction_location(offers, src)        # per-leg place from incoterm ("Ghent OR Lille" → Lille for DAP)
     # Samuel 2026-11-25 item-level fixes (keyed on the source line, so they apply on
     # BOTH the text path and the Excel LLM-fallback path for parity):
     changed += _rec.fill_supplier_from_source(offers, src)       # supplier from "Supplier:" line
