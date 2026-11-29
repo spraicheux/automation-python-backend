@@ -364,6 +364,18 @@ _WHOLE_LOT_RE = re.compile(
     r"whole\s+lot|full\s+(?:lot|load|truck|pallet\s+load)|entire\s+lot|"
     r"take\s+the\s+whole|complete\s+lot", re.IGNORECASE)
 
+# A "full truck / load" phrase is ambiguous: "take the whole lot" is a purchase
+# condition, but "a full truck HOLDS 2700 cases" / "loading capacity only" states
+# shipping CAPACITY, not an all-or-nothing order (Samuel 2026-11-29: Northwick W09
+# Osprey Rail got an invented "whole lot only" from "A full truck holds 2700
+# cases"). When the line is capacity phrasing, it is NOT a whole-lot condition.
+_CAPACITY_RE = re.compile(
+    r"(?:full\s+)?(?:truck|load|lorry|container|pallet)\s+(?:holds?|fits|takes|carries)"
+    r"|holds?\s+\d[\d,]*\s*(?:cases?|cans?|bottles?|units?|pallets?)"
+    r"|per\s+(?:full\s+)?(?:truck|load|lorry|container)"
+    r"|(?:loading|truck(?:load)?)\s+capacity|capacity\s+only",
+    re.IGNORECASE)
+
 
 def annotate_whole_lot(offers: List[Dict[str, Any]], source_text: str) -> int:
     """Carry a 'whole lot only' condition onto an alternative delivery option the
@@ -380,6 +392,8 @@ def annotate_whole_lot(offers: List[Dict[str, Any]], source_text: str) -> int:
             continue
         ln = _source_line_for(o, lines)
         if not ln or not _WHOLE_LOT_RE.search(ln):
+            continue
+        if _CAPACITY_RE.search(ln):   # capacity statement, not a whole-lot order (W09)
             continue
         o["commercial_conditions"] = cc + " — whole lot only"
         _mark(o)
@@ -403,6 +417,8 @@ def capture_row_whole_lot(offers: List[Dict[str, Any]], source_text: str) -> int
             continue
         ln = _row_line_by_amount(o, lines) or _unique_source_line(o, lines)
         if not ln or not _WHOLE_LOT_RE.search(ln):
+            continue
+        if _CAPACITY_RE.search(ln):   # "a full truck holds 2700 cases" is capacity, not a whole-lot order
             continue
         m = re.search(r"all\s+(\d[\d,]*)\s*cases?", ln, re.IGNORECASE)
         note = ("whole lot only — "
@@ -1323,17 +1339,16 @@ def flag_no_available_stock(offers: List[Dict[str, Any]], source_text: str) -> i
         for _qk in ("quantity_case", "quantity_bottles", "quantity_pallets",
                     "quantity_ftl", "quantity_unit"):
             o[_qk] = None
-        # A price the source marks as a FORMER / HISTORICAL / PREVIOUS quote is a past
-        # figure, not a live offer, so it must not read as quotable — and one import
-        # order captured it while the other did not (Samuel 2026-11-28: W12 "previous
-        # EUR 36/case … Nothing available"; mirrors Ashmere A14). A merely reserved
-        # line keeps its live price for reference.
-        if re.search(r"former\s+quote|historical\s+price|\bprevious\b|\bformer\b"
-                     r"|price\s+only|old\s+price|was\s+(?:eur|gbp|usd|chf|€|£|\$)?\s*\d",
-                     ln, re.IGNORECASE):
-            for _pk in ("price_per_case", "price_per_unit", "price_per_bottle"):
-                if _pk in o:
-                    o[_pk] = None
+        # A FORMER / HISTORICAL / PREVIOUS quote is RETAINED, not blanked: the buyer
+        # should still see the previous figure, marked as historical. The row carries
+        # no available stock and is needs_manual_review, so it is already excluded
+        # from Best Prices / active comparison and never reads as a live GREEN quote
+        # — the historical price is kept for reference, separately from active offers
+        # (Samuel 2026-11-29: W12 "previous EUR 36/case" and A14 "Former quote EUR
+        # 42/case" must STILL show their price with a historical note, never a note
+        # that says no price was stated). Earlier code blanked the native price here,
+        # which (a) lost the figure and (b) left the EUR price in place, producing an
+        # inconsistent, misleading "no price in the row" self-check.
         _mark(o)
         changed += 1
     return changed
@@ -2337,6 +2352,34 @@ def fix_wrapped_pack_unit_price(offers: List[Dict[str, Any]], source_text: str) 
         if not ln or not _PACK_BASIS_RE.search(ln):
             continue
         did = False
+        # A wrapped multipack is a non-substitutable format vs loose cans of the
+        # same beer (source: "no substitution by loose cans"). Carry the
+        # presentation into product_type so it is its own SKU/peer — matching the
+        # structured reader (Ashmere A02) and guarding against an import order
+        # where the LLM resolves "same Kestrel pils as W01" to the clean identity,
+        # which would otherwise collapse the wrapped line into the loose group
+        # (Samuel 2026-11-29: A01 loose must never line up against A02/W02 wrapped).
+        if not o.get("product_type"):
+            o["product_type"] = "wrapped multipack"
+            did = True
+        # A CONFIRMED per-pack basis means the per-can price is case ÷ pack, so the
+        # "unit ≠ case/pack" conflict the self-check raised is false — the quoted
+        # €2.70 is per six-pack, not a second per-can price. Strip that stale
+        # conflict flag whenever the pack basis is confirmed, in BOTH import orders
+        # (the one the repair below corrected AND the one where the LLM already
+        # emitted the per-can price but kept the conflict note) — the removal filter
+        # only matched one wording and left W02's actual flag in place (Samuel
+        # 2026-11-29: W02 kept a false price-conflict note though €2.70/6-pack
+        # correctly becomes €0.45/can).
+        _before = o.get("error_flags") or []
+        _kept = [f for f in _before if not (isinstance(f, str) and (
+            "does not match unit" in f.lower()
+            or "price_per_case/units_per_case" in f
+            or "case discount" in f.lower()))]
+        if len(_kept) != len(_before):
+            o["error_flags"] = _kept
+            o["needs_manual_review"] = False   # no real conflict; gate re-decides
+            did = True
         # Repair the per-unit price only when the LLM left it per-PACK. The note,
         # however, is attached whenever the source states a pack basis — not only
         # when a repair was needed — so a run where the LLM already emitted the
@@ -2346,8 +2389,6 @@ def fix_wrapped_pack_unit_price(offers: List[Dict[str, Any]], source_text: str) 
         if ppu is None or abs(ppu - per_can) > 0.01:
             o["price_per_unit"] = per_can
             o["price_per_unit_eur"] = None
-            o["error_flags"] = [f for f in (o.get("error_flags") or [])
-                if not (isinstance(f, str) and "does not match unit" in f.lower())]
             o["needs_manual_review"] = False   # no real conflict; gate re-decides
             did = True
         cc = _clean(o.get("commercial_conditions"))

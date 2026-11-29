@@ -81,6 +81,15 @@ def canonical_product(s: str | None) -> str:
         return ""
     v = _fold(s)
     v = re.sub(r"\b(gbx|gb|nrf|rf|coded|not\s+found)\b", " ", v)
+    # Strength ("5.0%", "40 %") lives in alcohol_percent and NEVER in the product
+    # identity. One reader leaves it in the name (Ashmere "Kestrel Strand Pils 330
+    # ml 5.0%" → canonical "…pils 5 0"), another extracts it to a field (Northwick
+    # "Strand Pils" → "…pils"), which split the SAME product into two canonical
+    # identities / comparison groups across suppliers (Samuel 2026-11-29: A01≠W01,
+    # A03≠W03). A number followed by "%" is unambiguously a percentage here, so
+    # dropping it before the punctuation fold makes both readers key identically;
+    # the real strength still separates 5% from 0% via the alcohol_percent SKU slot.
+    v = re.sub(r"\d+(?:[.,]\d+)?\s*%", " ", v)
     v = re.sub(r"[^a-z0-9]+", " ", v)
     tokens = [t for t in v.split() if t and t not in _NOISE_TOKENS]
     return " ".join(tokens)

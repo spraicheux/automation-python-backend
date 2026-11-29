@@ -65,6 +65,11 @@ _COSMETICS_TOKENS = [
     # A07 Dawn Loom Candle, B03 Silk Quay Candle).
     "candle", "candles", "scented candle", "home fragrance",
     "diffuser", "reed diffuser", "wax melt", "tea light", "pillar candle",
+    # Soap / bath & body sit in the non-alcohol (cosmetics) bucket too — a soap
+    # bar is personal care, not wines & spirits (Samuel 2026-11-29: Ashmere A09
+    # "Pine Ledger Soap 90 g" was filed under wines_spirits).
+    "soap", "soaps", "bar soap", "hand soap", "shower gel", "body wash",
+    "hand wash", "bath salts", "bath bomb", "bubble bath",
 ]
 
 _WINES_SPIRITS_TOKENS = [
@@ -76,6 +81,10 @@ _WINES_SPIRITS_TOKENS = [
     "champagne", "prosecco", "cava", "crémant",
     "red wine", "white wine", "rose wine", "rosé wine", "sparkling wine",
     "wines", "spirits", "vins", "vins et spiritueux",
+    # Beer family — a lager/ale/pils line is wines & spirits, not an uncategorised
+    # fallback, so the structured and text readers classify it identically (Samuel
+    # 2026-11-29: Kestrel Strand Pils A01/W01 must share a comparison group).
+    "beer", "lager", "pilsner", "pils", "ale", "stout", "bitter", "cider",
     # Format hints
     "abv", "alcohol", "alc/vol", "vintage", "aoc", "aop",
     "cs cognac", "cs whisky", "cs vodka",

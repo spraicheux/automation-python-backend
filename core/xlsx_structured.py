@@ -1891,23 +1891,26 @@ def extract_structured_products(file_path: str,
                 for _qk in ("quantity_case", "quantity_bottles",
                             "quantity_pallets", "quantity_ftl"):
                     prod.pop(_qk, None)
-                # A price the source marks as a FORMER / HISTORICAL / PREVIOUS quote is
-                # a past figure, not a live offer, so it must not read as quotable — and
-                # one extraction run captured it while another did not (Samuel 2026-11-28:
-                # A14 "Former quote EUR 42/case … Historical price only"; mirrors Northwick
-                # W12 "previous EUR 36/case"). A merely RESERVED parcel keeps its live
-                # price (B05 "parcel reserved … zero available", price 102 is current).
+                # A price the source marks as a FORMER / HISTORICAL / PREVIOUS quote
+                # is a past figure, not a live offer. It is RETAINED (not blanked) so
+                # the buyer can see the former quote, but the row carries no available
+                # stock and is needs_manual_review, so it is excluded from Best Prices
+                # / active comparison and never reads as a live GREEN quote — the
+                # historical figure is kept for reference, separately from active
+                # offers (Samuel 2026-11-29: A14 "Former quote EUR 42/case … Historical
+                # price only" and W12 "previous EUR 36/case" must still SHOW the price,
+                # with a note that says it is historical — never "no price stated").
+                # A merely RESERVED parcel also keeps its live price (B05 "parcel
+                # reserved … zero available", price 102 is current).
                 _hist_cleared = bool(re.search(
                     r"former\s+quote|historical\s+price|\bprevious\b|\bformer\b"
                     r"|price\s+only|old\s+price|was\s+(?:eur|gbp|usd|chf|€|£|\$)?\s*\d",
                     row_text, re.IGNORECASE))
-                if _hist_cleared:
-                    for _pk in ("price_per_case", "price_per_unit", "price_per_case_eur"):
-                        prod[_pk] = None
                 _reserved = bool(re.search(r"reserved", row_text, re.IGNORECASE))
                 _flag(("reserved for another buyer — zero available for new orders; "
                        "price retained for reference") if _reserved else
-                      ("sold out — historical price only, not a live offer" if _hist_cleared
+                      ("sold out — former/historical quote retained for reference, "
+                       "not a live offer; excluded from active comparison" if _hist_cleared
                        else "sold out — not available; retained for reference"))
             # (b) A currency but no price = the amount wasn't captured. Never show
             #     it green (Alder A03 lost its EUR 8.64).
@@ -2131,6 +2134,46 @@ def extract_structured_products(file_path: str,
                     prod["category_slug"] = _slug
             if (not prod.get("product_type")) and re.search(r"\bcandles?\b", row_text, re.IGNORECASE):
                 prod["product_type"] = "candle"
+
+            # ── Strength from the NAME (no dedicated ABV column) ─────────────
+            # Ashmere circulars write "<n>%" in the description ("… 5.0%", "… 40%")
+            # with no Strength column, so alcohol_percent stayed blank while the
+            # text/WhatsApp path extracts it — diverging the SKU/peer key for the
+            # SAME product between the two readers (Samuel 2026-11-29: A01 vs W01,
+            # A14 vs W12). Lift it into alcohol_percent so both readers key
+            # identically; an alcohol-free "0.0%" line (A04) stays a real value so
+            # it never peers with the 5% recipe.
+            if prod.get("alcohol_percent") is None:
+                _am = re.search(r"(\d+(?:[.,]\d+)?)\s*%", str(prod.get("product_name") or ""))
+                if _am:
+                    try:
+                        prod["alcohol_percent"] = float(_am.group(1).replace(",", "."))
+                    except ValueError:
+                        pass
+
+            # ── Wrapped multipack is a non-substitutable format ──────────────
+            # A case of loose cans and a case of the SAME beer shrink-wrapped into
+            # retail multipacks are explicitly non-substitutable (Ashmere A02
+            # "Wrapped retail format; cannot substitute loose cans"; Northwick W02).
+            # They share brand/volume/ABV/pack, so nothing in the attribute key
+            # separates them — carry the presentation into product_type so the
+            # wrapped line is its own SKU/peer and never lines up against the loose
+            # line as a cheaper quote (Samuel 2026-11-29: A01 loose == A02 wrapped).
+            if (not prod.get("product_type")
+                    and re.search(r"wrapped", row_text, re.IGNORECASE)
+                    and re.search(r"six|pack|multipack|retail\s+format", row_text, re.IGNORECASE)):
+                prod["product_type"] = "wrapped multipack"
+
+            # ── A gift / discovery SET has no single unit volume ─────────────
+            # "Mica Garden Discovery Set" is 2×50ml + 1×15ml — a component size is
+            # NOT the product's volume. The structured reader picked 50ml while the
+            # text path carried none, splitting the peer group between suppliers
+            # (Samuel 2026-11-29: A08 vs W07). Clear it so a set keys on name only,
+            # matching the text path (which normalize_set_identity_fields already
+            # strips on its side).
+            if re.search(r"discovery\s+set|gift\s+set|\bper\s+set\b|intact\s+sets?\b",
+                         f"{prod.get('product_name') or ''} {row_text}", re.IGNORECASE):
+                prod["unit_volume_ml"] = None
             # Perfume / cosmetic discriminators the sheet left in the NAME rather than a
             # Type column (Ashmere C02 "… EDP 100 ml TESTER", C03 "… RETAIL") must be
             # captured into their own fields: product_family_id now strips format / size /
