@@ -2992,6 +2992,36 @@ def _refresh_selfcheck(job_id: str, source_text: str) -> None:
         logger.warning(f"self-check refresh failed for {job_id}: {e}")
 
 
+def _backfill_eur_prices(offers: list) -> None:
+    """Fill any price_*_eur still null from the native price × the row's fx_rate.
+
+    _normalize_currency_and_prices sets the EUR columns from the price state BEFORE
+    the reconcile passes; a pass that then moves or repairs a native price (wrapped
+    per-can, per-piece retail unit) leaves its EUR twin null. A null EUR unit price
+    on a priced GREEN row is not actionable for Best Prices. This only FILLS nulls —
+    it never overwrites an EUR figure the normalizer already set (so the EUR-internal
+    consistency logic there is preserved). No-price / currency-unconfirmed rows have
+    a null native price and are skipped, so they are never stamped with a EUR figure.
+    """
+    for o in offers:
+        cur = (o.get("currency") or "").strip().upper()
+        fx = o.get("fx_rate")
+        try:
+            fx = float(fx) if fx not in (None, "") else (1.0 if cur in ("EUR", "") else None)
+        except (TypeError, ValueError):
+            fx = 1.0 if cur in ("EUR", "") else None
+        if fx is None:
+            continue
+        for _nat, _eur in (("price_per_unit", "price_per_unit_eur"),
+                           ("price_per_case", "price_per_case_eur")):
+            v = o.get(_nat)
+            if v is not None and o.get(_eur) is None:
+                try:
+                    o[_eur] = round(float(v) * fx, 4)
+                except (TypeError, ValueError):
+                    pass
+
+
 def _reconcile_text_offer(offers: list, source_text: str, job_id: str) -> None:
     """Deterministic source-reconciliation passes for a TEXT offer (Samuel
     2026-11-19): repair shifted per-case prices, inner-box packs, loose-piece
@@ -3056,6 +3086,8 @@ def _reconcile_text_offer(offers: list, source_text: str, job_id: str) -> None:
     changed += _rec.capture_row_whole_lot(offers, src)   # standalone whole-lot row (W21)
     changed += _rec.recover_dropped_identity_tokens(offers, src)  # dropped brand word (W01/W07/W19)
     changed += _rec.normalize_set_identity_fields(offers, src)    # set range/volume leak (W07)
+    changed += _rec.resolve_same_as_reference(offers, src)        # "Same X as W01" → copy W01's identity (W02)
+    changed += _rec.capture_lead_time(offers, src)               # stated lead time → commercial_conditions (W08)
     # LAST: once every row's own supplier/date is settled, stamp the single
     # document-level supplier + offer date onto any row the LLM left blank so the
     # two import orders are identical (W03/W06/W08/W17/W21 — Samuel 2026-11-28).
@@ -4433,6 +4465,12 @@ async def process_offer(payload, job_id: str):
             # Cross-source basis sync runs for EVERY offer (incl. spreadsheets), so
             # a row mirroring a WhatsApp basis-unstated twin is cleared too.
             _sync_basis_from_twin(offers, job_id)
+            # EUR columns are populated by _normalize_currency_and_prices BEFORE the
+            # reconcile passes run; a pass that then sets or repairs a native price
+            # (wrapped per-can W02, per-piece honor_retail W06) leaves its EUR twin
+            # null → a GREEN row with no EUR unit price (Samuel 2026-11-30). Backfill
+            # any EUR price still null from the native price × the row's fx_rate.
+            _backfill_eur_prices(offers)
         except Exception as _cp_exc:
             logger.warning(f"completeness pass failed for {job_id}: {_cp_exc}")
 

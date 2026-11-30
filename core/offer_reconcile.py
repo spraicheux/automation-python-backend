@@ -1815,6 +1815,82 @@ def fix_disjunction_location(offers: List[Dict[str, Any]], source_text: str) -> 
     return changed
 
 
+_SAME_AS_RE = re.compile(r"\bsame\b.*?\bas\s+([A-Z]\d{1,3})\b", re.IGNORECASE)
+
+
+def resolve_same_as_reference(offers: List[Dict[str, Any]], source_text: str) -> int:
+    """A row whose source says "Same <product> as <REF>" is the SAME product as the
+    referenced row (Northwick W02 "Same Kestrel pils as W01, same size, strength…"),
+    but the LLM stored brand="Same", product_name="Kestrel pils as W01" and no
+    strength, so it never pairs with its twin (Samuel 2026-11-30: A02/W02 wrapped
+    Kestrel in different comparison groups). Copy the referenced row's identity
+    (brand, product_name, alcohol_percent, unit_volume_ml) — the wrapped/loose split
+    is preserved separately by product_type, so the wrapped line groups with the
+    other supplier's wrapped line, not with loose cans."""
+    if not source_text:
+        return 0
+    lines = [l.strip() for l in str(source_text).splitlines() if l.strip()]
+    by_ref = {}
+    for o in offers:
+        r = str(o.get("product_reference") or "").upper().strip()
+        if r:
+            by_ref[r] = o
+    changed = 0
+    for o in offers:
+        ln = _unique_source_line(o, lines) or _row_line_by_amount(o, lines)
+        if not ln:
+            continue
+        m = _SAME_AS_RE.search(ln)
+        if not m:
+            continue
+        src = by_ref.get(m.group(1).upper())
+        # Only resolve when THIS row's identity actually looks like an unresolved
+        # cross-reference ("Same …", or the ref id sits in its name) — never
+        # overwrite a cleanly-extracted row.
+        _bn = f"{o.get('brand') or ''} {o.get('product_name') or ''}".lower()
+        if not src or src is o:
+            continue
+        if not (_bn.strip().startswith("same") or m.group(1).lower() in _bn or "as w" in _bn or "as a" in _bn):
+            continue
+        for k in ("brand", "product_name", "alcohol_percent", "unit_volume_ml"):
+            if src.get(k) not in (None, "", "Not Found"):
+                o[k] = src.get(k)
+        _mark(o)
+        changed += 1
+    return changed
+
+
+_LEAD_TIME_RE = re.compile(
+    r"(?:lead\s*time|delivery\s+lead\s+time)[^.\d]{0,12}?(\d+)\s*"
+    r"(working\s+days?|days?|weeks?)", re.IGNORECASE)
+
+
+def capture_lead_time(offers: List[Dict[str, Any]], source_text: str) -> int:
+    """Carry an explicitly stated delivery lead time ("Lead time 11 days") onto the
+    row's commercial_conditions — the lead_time field is dropped in persistence, so
+    the only durable home is the conditions text (Samuel 2026-11-30: A10/B08/C05 and
+    Northwick W08 lost their stated lead time, rows green)."""
+    if not source_text:
+        return 0
+    lines = [l.strip() for l in str(source_text).splitlines() if l.strip()]
+    changed = 0
+    for o in offers:
+        cc = _clean(o.get("commercial_conditions"))
+        if "lead time" in cc.lower():
+            continue
+        ln = _row_line_by_amount(o, lines) or _unique_source_line(o, lines)
+        if not ln:
+            continue
+        m = _LEAD_TIME_RE.search(ln)
+        if not m:
+            continue
+        o["commercial_conditions"] = (cc + " | " if cc else "") + \
+            f"lead time {m.group(1)} {m.group(2).lower()}"
+        _mark(o)
+        changed += 1
+    return changed
+
+
 def _blank_quantity(o: Dict[str, Any]) -> None:
     for k in ("quantity_case", "quantity_bottles", "quantity_pallets",
               "quantity_ftl", "quantity_unit"):

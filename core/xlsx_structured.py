@@ -2174,6 +2174,45 @@ def extract_structured_products(file_path: str,
             if re.search(r"discovery\s+set|gift\s+set|\bper\s+set\b|intact\s+sets?\b",
                          f"{prod.get('product_name') or ''} {row_text}", re.IGNORECASE):
                 prod["unit_volume_ml"] = None
+
+            # ── Vintage from the NAME ("… vintage 2024") → the vintage field ──
+            # Parity with the text path, which extracts the vintage to its own field
+            # (Samuel 2026-11-30: B06 Rosebank kept "vintage 2024" in the name with an
+            # empty vintage slot while Northwick W19 had vintage=2024, splitting the
+            # peer group). canonical_product drops the "vintage <year>" token too, so
+            # both readers key on "rosebank cove rose" | vintage 2024.
+            if not prod.get("vintage"):
+                _vm = re.search(r"\bvintage\s+(\d{4})\b", str(prod.get("product_name") or ""), re.IGNORECASE)
+                if _vm:
+                    prod["vintage"] = _vm.group(1)
+
+            # ── Weight from the NAME ("… 210 g", "190g") → size_weight_g ──────
+            # A candle / soap is a SOLID measured in grams, not ml. The structured
+            # reader left size_weight_g blank while the text path captured it, so the
+            # Excel candle keyed "…candle|" and the text candle "…candle|210.0" and
+            # they never paired (Samuel 2026-11-30: A07/W06, B03/W17). Grams only,
+            # and only for a solid (no ml volume) — never coerce grams to ml.
+            if not prod.get("size_weight_g") and not prod.get("unit_volume_ml"):
+                _gm = re.search(r"(\d+(?:[.,]\d+)?)\s*g(?:r|ram|rams)?\b",
+                                str(prod.get("product_name") or ""), re.IGNORECASE)
+                if _gm:
+                    try:
+                        prod["size_weight_g"] = float(_gm.group(1).replace(",", "."))
+                    except ValueError:
+                        pass
+
+            # ── Lead time stated in the notes → commercial_conditions ─────────
+            # lead_time is dropped in persistence, so carry an explicitly stated lead
+            # time into commercial_conditions where it survives (Samuel 2026-11-30:
+            # A10 "Lead time 9 days", B08 "Lead time 14 days", C05 "delivery lead time
+            # 12 days" were lost, rows green).
+            _ltm = re.search(r"(?:lead\s*time|delivery\s+lead\s+time)[^.\d]{0,12}?(\d+)\s*"
+                             r"(working\s+days?|days?|weeks?)", row_text, re.IGNORECASE)
+            if _ltm:
+                _ccx = prod.get("commercial_conditions") or ""
+                if "lead time" not in _ccx.lower():
+                    prod["commercial_conditions"] = (_ccx + " | " if _ccx else "") + \
+                        f"lead time {_ltm.group(1)} {_ltm.group(2).lower()}"
             # Perfume / cosmetic discriminators the sheet left in the NAME rather than a
             # Type column (Ashmere C02 "… EDP 100 ml TESTER", C03 "… RETAIL") must be
             # captured into their own fields: product_family_id now strips format / size /

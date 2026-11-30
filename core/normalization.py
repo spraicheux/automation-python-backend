@@ -90,6 +90,15 @@ def canonical_product(s: str | None) -> str:
     # dropping it before the punctuation fold makes both readers key identically;
     # the real strength still separates 5% from 0% via the alcohol_percent SKU slot.
     v = re.sub(r"\d+(?:[.,]\d+)?\s*%", " ", v)
+    # Vintage ("vintage 2024") lives in the vintage SKU slot, not the identity. One
+    # reader leaves "vintage 2024" in the name (Ashmere B06 → canonical "…rose
+    # vintage 2024"), another extracts it to the vintage field (Northwick W19 →
+    # "…rose" | vintage 2024), which split the SAME wine across suppliers (Samuel
+    # 2026-11-30: B06≠W19). Drop the "vintage <year>" token (and a stray "vintage")
+    # so both readers key identically; the year still separates 2024 from 2025 via
+    # the vintage slot.
+    v = re.sub(r"\bvintage\s+\d{4}\b", " ", v)
+    v = re.sub(r"\bvintage\b", " ", v)
     v = re.sub(r"[^a-z0-9]+", " ", v)
     tokens = [t for t in v.split() if t and t not in _NOISE_TOKENS]
     return " ".join(tokens)
