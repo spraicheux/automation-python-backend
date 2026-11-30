@@ -3114,6 +3114,10 @@ def _reconcile_text_offer(offers: list, source_text: str, job_id: str) -> None:
     except Exception as e:
         logger.warning(f"reconcile pre-clear failed for {job_id}: {e}")
         return
+    # A reconcile pass that moved/repaired a native price (wrapped per-can W02,
+    # per-piece retail W06/W07) left its EUR twin null; backfill BEFORE the re-save
+    # so the persisted rows carry the EUR unit price (Samuel 2026-11-30).
+    _backfill_eur_prices(offers)
     for o in offers:
         o.pop("_dirty", None)
         try:
