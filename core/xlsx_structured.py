@@ -2201,18 +2201,23 @@ def extract_structured_products(file_path: str,
                     except ValueError:
                         pass
 
-            # ── Lead time stated in the notes → commercial_conditions ─────────
-            # lead_time is dropped in persistence, so carry an explicitly stated lead
-            # time into commercial_conditions where it survives (Samuel 2026-11-30:
-            # A10 "Lead time 9 days", B08 "Lead time 14 days", C05 "delivery lead time
-            # 12 days" were lost, rows green).
+            # ── Lead time stated in the notes → lead_time FIELD + conditions ──
+            # An explicitly stated delivery lead time ("Lead time 9 days") must land
+            # in the structured lead_time FIELD — it persists and the app shows it —
+            # not only in commercial_conditions. Leaving the field "Not Found" beside
+            # a conditions note that carries the number is a contradiction the client
+            # flagged (Samuel 2026-11-30: A10 9 days, B08 14 days, C05 12 days were in
+            # conditions but the lead_time field still read Not Found).
             _ltm = re.search(r"(?:lead\s*time|delivery\s+lead\s+time)[^.\d]{0,12}?(\d+)\s*"
                              r"(working\s+days?|days?|weeks?)", row_text, re.IGNORECASE)
             if _ltm:
+                _lt = f"{_ltm.group(1)} {_ltm.group(2).lower()}"
+                if str(prod.get("lead_time") or "").strip().lower() in ("", "not found"):
+                    prod["lead_time"] = _lt
                 _ccx = prod.get("commercial_conditions") or ""
                 if "lead time" not in _ccx.lower():
                     prod["commercial_conditions"] = (_ccx + " | " if _ccx else "") + \
-                        f"lead time {_ltm.group(1)} {_ltm.group(2).lower()}"
+                        f"lead time {_lt}"
             # Perfume / cosmetic discriminators the sheet left in the NAME rather than a
             # Type column (Ashmere C02 "… EDP 100 ml TESTER", C03 "… RETAIL") must be
             # captured into their own fields: product_family_id now strips format / size /

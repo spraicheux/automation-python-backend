@@ -4127,6 +4127,20 @@ def clean_product_data(product: dict) -> dict:
 
             # Convert None, empty strings, null, and 0 to appropriate default
             if value in [None, "Not Found", "", "null", 0, "0"]:
+                # An explicit 0 for alcohol_percent is a CONFIRMED value — an
+                # alcohol-free line ("0.0%", Ashmere A04) — NOT a missing field. Every
+                # other numeric 0 here (price, volume, qty) is meaningless and defaults,
+                # but 0.0 == 0 in Python so a real 0% ABV was being swept into the
+                # default (None) and dropped from the SKU/peer key, letting the 0.0%
+                # line share identity with the 5% recipe (Samuel 2026-11-30: A04). Keep
+                # the zero so the identity carries it and filtering/matching see it.
+                if field == 'alcohol_percent' and str(value).strip() not in ('', 'None', 'Not Found', 'null'):
+                    try:
+                        if float(value) == 0.0:
+                            cleaned_product[field] = 0.0
+                            continue
+                    except (TypeError, ValueError):
+                        pass
                 # A priced row the parser flagged "currency unconfirmed" (the file
                 # names no currency anywhere) must NOT be defaulted to EUR here —
                 # keep it None so the amount stays as quoted and out of comparison,
@@ -4242,10 +4256,14 @@ def clean_product_data(product: dict) -> dict:
     if _is_rtd(cleaned_product.get('product_name'), cleaned_product.get('alcohol_percent')):
         cleaned_product['sub_category'] = "RTD"
 
-    # Convert any 0 values to None for numeric fields that shouldn't have 0 as a valid value
+    # Convert any 0 values to None for numeric fields that shouldn't have 0 as a valid value.
+    # alcohol_percent is DELIBERATELY excluded: an explicit 0.0% (alcohol-free beer,
+    # Ashmere A04 "0.0%") is a CONFIRMED value, not a missing field, and must survive
+    # into the SKU/peer key so a 0% line never shares identity with the 5% recipe
+    # (Samuel 2026-11-30). 0 remains invalid for a pallet/qty/MOQ/volume/pack count.
     numeric_fields_never_zero = [
         'cases_per_pallet', 'quantity_case', 'moq_cases',
-        'alcohol_percent', 'unit_volume_ml', 'units_per_case'
+        'unit_volume_ml', 'units_per_case'
     ]
 
     for field in numeric_fields_never_zero:

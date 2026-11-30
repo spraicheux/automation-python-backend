@@ -551,7 +551,19 @@ def is_valid_offer(offer_dict: dict) -> bool:
                         'price_per_unit_eur', 'price_per_case_eur'):
                 if offer_dict.get(_pk) in (0, 0.0):
                     offer_dict[_pk] = None
-            if isinstance(flags, list):
+            # A row that RETAINS an as-quoted amount (a price IS stated, only its
+            # per-case/per-bottle basis is unconfirmed — Ashmere A06 "as quoted:
+            # GBP 72") must NOT also be labelled "no price stated in source": the
+            # source did state a price, and the basis-unconfirmed flag already
+            # explains why the numeric price fields are blank. The two together read
+            # as a contradiction (Samuel 2026-11-30: A06 kept GBP 72 yet said no price
+            # stated). Keep it under review, drop only the misleading label.
+            _cc_q = str(offer_dict.get('commercial_conditions') or '').lower()
+            _has_quoted = ('as quoted' in _cc_q or 'basis unconfirmed' in _cc_q
+                           or any(isinstance(f, str) and (
+                               'as quoted' in f.lower() or 'basis unconfirmed' in f.lower()
+                               or 'kept as quoted' in f.lower()) for f in flags))
+            if isinstance(flags, list) and not _has_quoted:
                 _m = 'Price on request — no price stated in source'
                 if _m not in flags:
                     flags.append(_m)
@@ -2685,16 +2697,17 @@ def _apply_offer_level(safe_data: dict, conditions, cond_valid_until,
     validity only fills valid_until when the offer did not state an explicit
     one. All condition / source notes are merged into error_flags so nothing
     is silently dropped."""
+    # A row whose OWN validity overrides the circular's — a line that says it expired
+    # 25 Nov while the header is valid to 4 Dec — must shed BOTH the header's
+    # "Validity:" clause AND the stale "validity '4 December' resolved to …" note: the
+    # row's valid_until (25 Nov) sitting beside a flag still citing 4 December reads as
+    # a contradiction and re-raises the "still says 4 December" complaint (Samuel
+    # 2026-11-28 / 2026-11-30: B09/W22). Drop only those; keep every other clause/flag.
+    _rv = safe_data.get('valid_until')
+    _stale_validity = bool(_rv and cond_valid_until and str(_rv) != str(cond_valid_until))
     if conditions:
         _conds = conditions
-        # A row whose OWN validity overrides the circular's — a line that says it
-        # expired 25 Nov while the header is valid to 4 Dec — must NOT also carry
-        # the header's validity clause: next to the row's valid_until (25 Nov) and
-        # its expiry flag it reads as a contradiction and re-raises the very "still
-        # says 4 December" complaint the row-level override resolved (Samuel
-        # 2026-11-28: B09/W22). Drop only the Validity clause; keep the rest.
-        _rv = safe_data.get('valid_until')
-        if _rv and cond_valid_until and str(_rv) != str(cond_valid_until):
+        if _stale_validity:
             _conds = re.sub(r"\s*Validity:[^;|]*(?:;|$)", " ", _conds)
             _conds = re.sub(r"\s{2,}", " ", _conds).strip(" ;|")
         # Merge, never overwrite — a row may already carry its OWN note (an
@@ -2715,7 +2728,16 @@ def _apply_offer_level(safe_data: dict, conditions, cond_valid_until,
     flags = safe_data.get('error_flags') or []
     if not isinstance(flags, list):
         flags = []
-    for f in list(cond_flags or []) + list(source_flags or []):
+    _merge = list(cond_flags or []) + list(source_flags or [])
+    if _stale_validity:
+        # Never let the header-validity resolution note ("validity '4 December 2026'
+        # resolved to 2026-12-04") onto an expired row, and strip it if an earlier
+        # pass already added it — the row's real expiry (valid_until + the "offer
+        # expired" flag) is the truth here (Samuel 2026-11-30: B09).
+        _vre = re.compile(r"(?i)^\s*validity\s+'")
+        _merge = [f for f in _merge if not (isinstance(f, str) and _vre.match(f))]
+        flags = [f for f in flags if not (isinstance(f, str) and _vre.match(f))]
+    for f in _merge:
         if f not in flags:
             flags.append(f)
     safe_data['error_flags'] = flags

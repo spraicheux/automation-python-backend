@@ -1436,6 +1436,13 @@ def flag_expired_offer(offers: List[Dict[str, Any]], source_text: str) -> int:
                 _parts = [p.strip() for p in re.split(r"\s*[;|]\s*", _cc)
                           if p.strip() and not re.match(r"(?i)validity\s*:", p.strip())]
                 o["commercial_conditions"] = " | ".join(_parts) if _parts else None
+            # Same for error_flags: the header-validity resolution note ("validity
+            # '4 December 2026 …' resolved to 2026-12-04") still cites the generic
+            # date and contradicts the row's own 25-Nov expiry — strip it so only the
+            # expiry flag + valid_until describe this row (Samuel 2026-11-30: W22).
+            o["error_flags"] = [f for f in (o.get("error_flags") or [])
+                                if not (isinstance(f, str)
+                                        and re.match(r"(?i)\s*validity\s+'", f))]
         o["_expired_flagged"] = True
         _mark(o)
         changed += 1
@@ -1866,10 +1873,10 @@ _LEAD_TIME_RE = re.compile(
 
 
 def capture_lead_time(offers: List[Dict[str, Any]], source_text: str) -> int:
-    """Carry an explicitly stated delivery lead time ("Lead time 11 days") onto the
-    row's commercial_conditions — the lead_time field is dropped in persistence, so
-    the only durable home is the conditions text (Samuel 2026-11-30: A10/B08/C05 and
-    Northwick W08 lost their stated lead time, rows green)."""
+    """Carry an explicitly stated delivery lead time ("Lead time 11 days") into the
+    lead_time FIELD (it persists and the app shows it) and the row's conditions text
+    (Samuel 2026-11-30: A10/B08/C05 and Northwick W08 lost their stated lead time —
+    the field read "Not Found" beside a conditions note that had the number)."""
     if not source_text:
         return 0
     lines = [l.strip() for l in str(source_text).splitlines() if l.strip()]
@@ -1884,8 +1891,10 @@ def capture_lead_time(offers: List[Dict[str, Any]], source_text: str) -> int:
         m = _LEAD_TIME_RE.search(ln)
         if not m:
             continue
-        o["commercial_conditions"] = (cc + " | " if cc else "") + \
-            f"lead time {m.group(1)} {m.group(2).lower()}"
+        _lt = f"{m.group(1)} {m.group(2).lower()}"
+        if _clean(o.get("lead_time")).lower() in ("", "not found"):
+            o["lead_time"] = _lt
+        o["commercial_conditions"] = (cc + " | " if cc else "") + f"lead time {_lt}"
         _mark(o)
         changed += 1
     return changed
@@ -2292,8 +2301,14 @@ def flag_unlabeled_quantity_balance(offers: List[Dict[str, Any]],
         ef = o.get("error_flags")
         if not isinstance(ef, list):
             ef = []
-        _msg = (f"stock quantity unit unconfirmed — the source states a balance "
-                f"with no unit label; quantity left blank, flagged for review")
+        # The number is RETAINED (275) as an unconfirmed balance — only the unit is
+        # unknown — so the note must not say "quantity left blank", which contradicts
+        # the kept value (Samuel 2026-11-30: W05 showed 275 yet said quantity blank).
+        _msg = ((f"stock quantity unit unconfirmed — the source states a balance of "
+                 f"{bal} with no unit label; shown as an unconfirmed balance (not "
+                 f"confirmed cases), flagged for review") if bal else
+                (f"stock quantity unit unconfirmed — the source states a balance "
+                 f"with no unit label; quantity left blank, flagged for review"))
         if _msg not in ef:
             ef.append(_msg)
         o["error_flags"] = ef
