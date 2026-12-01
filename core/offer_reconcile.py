@@ -461,6 +461,12 @@ def recover_dropped_identity_tokens(offers: List[Dict[str, Any]],
         cut = _IDENT_STOP_RE.search(rest)
         desc = (rest[:cut.start()] if cut else rest).strip(" .,-—–:")
         words = desc.split()
+        # Drop a leading filler word ("Same Alderwick Estuary Pils") so it is never
+        # restored as the brand and never counted as a "missing" descriptor — the
+        # real brand is the next word (Samuel 2026-12-01: W02 brand reverted to
+        # "Same" here after fix_filler_brand had corrected it).
+        while words and words[0].lower() in _FILLER_BRAND:
+            words = words[1:]
         if not (1 <= len(words) <= 6):
             continue
         desc_tokens = [w.lower() for w in words]
@@ -825,8 +831,32 @@ def _int(s) -> Optional[int]:
         return None
 
 
+_REF_LEAD_RE = re.compile(r"^([A-Za-z]{1,3}\d{1,4})\b")
+
+
+def _line_for_ref(o: Dict[str, Any], lines: List[str]) -> Optional[str]:
+    """The ONE source line whose leading ticket ('W21 —', 'A03 —') equals this
+    row's product_reference. In an enumerated circular the ref is a unique, exact
+    anchor — safer than fuzzy token overlap, which collapses near-identical
+    neighbours (Samuel 2026-12-01: two Cedarhaven lines W20/W21 differ only by
+    RETAIL vs TESTER, so token matching can't tell them apart, but the ticket can)."""
+    r = str(o.get("product_reference") or "").strip().upper()
+    if not r or not re.fullmatch(r"[A-Za-z]{1,3}\d{1,4}", r):
+        return None
+    hits = []
+    for ln in lines:
+        m = _REF_LEAD_RE.match(ln.strip())
+        if m and m.group(1).upper() == r:
+            hits.append(ln)
+    return hits[0] if len(hits) == 1 else None
+
+
 def _source_line_for(o: Dict[str, Any], lines: List[str]) -> Optional[str]:
-    """The source line whose text contains the offer's brand/product tokens."""
+    """The source line whose text contains the offer's brand/product tokens.
+    Prefers an exact leading-ticket match when the row carries its reference."""
+    ref_ln = _line_for_ref(o, lines)
+    if ref_ln:
+        return ref_ln
     toks = [t for t in re.findall(r"[a-z0-9]+", _ident(o).lower()) if len(t) > 2]
     if not toks:
         return None
@@ -929,9 +959,9 @@ _LOOSE_PIECES_RE = re.compile(r"(\d[\d,]*)\s*(?:pieces?|pcs?|pc)\s+available", r
 # Silk). Only when a RETAIL signal is present, so "6 bottles per case" (a pack
 # spec) is never read as the quantity.
 _RETAIL_QTY_RE = re.compile(
-    r"(\d[\d,]*)\s+(?:individual\s+)?(?:bottles?|pieces?|candles?|sprays?|sets?)\b"
-    r"(?=.*(?:per\s+(?:bottle|piece|candle|set|spray|unit)"
-    r"|/\s*(?:bottle|piece|candle|set|spray)|each\b|retail|individual|tester|unboxed|intact))",
+    r"(\d[\d,]*)\s+(?:individual\s+)?(?:bottles?|pieces?|candles?|sprays?|sets?|bars?)\b"
+    r"(?=.*(?:per\s+(?:bottle|piece|candle|set|spray|unit|bar)"
+    r"|/\s*(?:bottle|piece|candle|set|spray|bar)|each\b|retail|individual|tester|unboxed|intact))",
     re.IGNORECASE)
 
 
@@ -975,7 +1005,8 @@ _BASIS_UNSTATED_RE = re.compile(
 # case", "/btl", "the case", "each". Shared by flag_absent_price_basis (below)
 # and the self-check (field_check.check_source_fidelity) so the two never drift.
 _BASIS_UNIT = (r"(?:cases?|cs|bottles?|btls?|bot|units?|pieces?|pcs?|pc|cans?|"
-               r"kegs?|sets?|candles?|litres?|liters?|ltr|l)")
+               r"kegs?|sets?|candles?|bars?|sachets?|jars?|tins?|tubs?|tubes?|"
+               r"pouches?|sticks?|packs?|six-?packs?|litres?|liters?|ltr|l)")
 _BASIS_STATED_RE = re.compile(
     # an optional modifier word allows "per gift set" / "per loose bottle"
     r"\bper\s+(?:\w+\s+)?" + _BASIS_UNIT + r"\b"   # per case / per bottle / per gift set
@@ -1202,7 +1233,12 @@ def _unique_source_line(o: Dict[str, Any], lines: List[str]) -> Optional[str]:
     """The ONE source line that contains every identity token of this row, or None.
     An amount-changing pass must use this, never the fuzzy best-overlap matcher,
     which returns the same line for every duplicate-named lot and would corrupt it
-    (Samuel: _source_line_for put one price on all six Chivas lots)."""
+    (Samuel: _source_line_for put one price on all six Chivas lots). An exact
+    leading-ticket match is preferred — it disambiguates duplicate-named neighbours
+    the token test cannot (W20/W21 Cedarhaven)."""
+    ref_ln = _line_for_ref(o, lines)
+    if ref_ln:
+        return ref_ln
     toks = [t for t in re.findall(r"[a-z0-9]+", _ident(o).lower()) if len(t) > 2]
     if not toks:
         return None
@@ -1214,7 +1250,11 @@ def _row_line_by_amount(o: Dict[str, Any], lines: List[str]) -> Optional[str]:
     """Like _unique_source_line but, when two lots share the name (Grey Inlet
     Eider Rock C-83 open vs C-84 closed), disambiguate by the row's own price /
     quantity number so each lot resolves to its OWN line. Returns None if still
-    ambiguous — the caller then does nothing, never acts on the wrong lot."""
+    ambiguous — the caller then does nothing, never acts on the wrong lot. An exact
+    leading-ticket match wins outright when the row carries its reference."""
+    ref_ln = _line_for_ref(o, lines)
+    if ref_ln:
+        return ref_ln
     toks = [t for t in re.findall(r"[a-z0-9]+", _ident(o).lower()) if len(t) > 2]
     if not toks:
         return None
@@ -1515,6 +1555,8 @@ _RETAIL_UNIT_SIGNAL_RE = re.compile(
     r"|/\s*(?:gift\s*)?set\b|/\s*candle\b|/\s*spray\b"
     r"|\d+\s+(?:intact\s+)?sets?\b|\bsets?\s+at\b|intact\s+set"
     r"|\d+\s+individual\s+(?:bottles?|candles?|pieces?)"
+    # per-bar retail (Mallowfen soap W15): "USD 1.25 per bar", "/bar", "380 bars"
+    r"|per\s+bar\b|/\s*bar\b|\d+\s+bars?\b"
     r"|retail\s+box|retail\s+bottle|retail\s+boxed|\d+\s+pieces?\b|stock\s+is\s+pieces",
     re.IGNORECASE)
 _CASE_BASIS_SIGNAL_RE = re.compile(
@@ -1540,6 +1582,7 @@ def honor_retail_unit_price(offers: List[Dict[str, Any]], source_text: str) -> i
         if not _RETAIL_UNIT_SIGNAL_RE.search(low) or _CASE_BASIS_SIGNAL_RE.search(low):
             continue
         unit_word = ("sets" if re.search(r"gift\s*set|\bset\b", low)
+                     else "bars" if re.search(r"\bbars?\b|per\s+bar", low)
                      else "pieces")
         pu = _f(o.get("price_per_unit"))
         pc = _f(o.get("price_per_case"))
@@ -1549,8 +1592,8 @@ def honor_retail_unit_price(offers: List[Dict[str, Any]], source_text: str) -> i
         _mex = re.search(
             r"(USD|EUR|GBP|CHF|HKD|SGD|CAD|AUD|\$|€|£)\s*([\d][\d.,]*)\s*"
             r"(?:each|apiece"
-            r"|per\s+(?:gift\s*set|set|candle|piece|pc|bottle|unit)"
-            r"|/\s*(?:gift\s*set|set|candle|piece|pc|bottle|unit))",   # "EUR 23/set"
+            r"|per\s+(?:gift\s*set|set|candle|piece|pc|bottle|unit|bar)"
+            r"|/\s*(?:gift\s*set|set|candle|piece|pc|bottle|unit|bar))",   # "EUR 23/set"
             ln, re.IGNORECASE)
         if _mex:
             try:
@@ -1599,6 +1642,19 @@ def honor_retail_unit_price(offers: List[Dict[str, Any]], source_text: str) -> i
             o["price_per_case_eur"] = None
         o["units_per_case"] = None
         o["quantity_unit"] = unit_word
+        # The retail count is the number this row's own line states next to the unit
+        # noun ("11 bottles at USD 33/bottle", "13 sets available"). It is the loose
+        # per-unit count, NOT a case pack — read it from the anchored line so it
+        # overrides a value bled from an adjacent row or mis-mapped into cases
+        # (Samuel 2026-12-01: Northbridge W21 Cedarhaven showed 7 — bled from the
+        # neighbouring W20 — instead of 11; W07 Ternlight's 13 sets were stored as
+        # 13 cases). Only fires on an anchored line, so a plain per-case row is safe.
+        _mq = _RETAIL_QTY_RE.search(ln)
+        if _mq:
+            _rn = _int(_mq.group(1))
+            if _rn and float(_rn) != (_f(o.get("quantity_bottles")) or 0):
+                o["quantity_bottles"] = float(_rn)
+            o["quantity_case"] = None          # the count is retail units, not cases
         # A per-piece item has no case quantity. When the real count is already in
         # quantity_bottles, a leftover quantity_case (the LLM read "8 bottles" as
         # "1 case") would show a phantom "1 case" beside the pieces — drop it
@@ -1864,6 +1920,37 @@ def resolve_same_as_reference(offers: List[Dict[str, Any]], source_text: str) ->
                 o[k] = src.get(k)
         _mark(o)
         changed += 1
+    return changed
+
+
+_FILLER_BRAND = {"same", "ditto", "idem", "do", "as above", "as per above",
+                 "s/a", "sa", "ditto."}
+
+
+def fix_filler_brand(offers: List[Dict[str, Any]], source_text: str = "") -> int:
+    """A row whose brand is a filler word ("Same", "Ditto") the extractor copied
+    from a "Same <brand> <product> …" line (Samuel 2026-12-01: Northbridge W02
+    "Same Alderwick Estuary Pils" stored brand="Same", product_name carrying the
+    real brand). When another row's brand is the leading word of this row's
+    product_name, split it back out: brand = that brand, product_name = remainder.
+    Conservative — only acts when a sibling brand actually matches, so a genuine
+    brand is never touched and no brand is ever blanked to a guess."""
+    brands: Dict[str, str] = {}
+    for o in offers:
+        b = _clean(o.get("brand"))
+        if b and b.lower() not in _FILLER_BRAND:
+            brands[b.lower()] = b
+    changed = 0
+    for o in offers:
+        b = _clean(o.get("brand"))
+        if not b or b.lower() not in _FILLER_BRAND:
+            continue
+        toks = _clean(o.get("product_name")).split()
+        if toks and toks[0].lower() in brands:
+            o["brand"] = brands[toks[0].lower()]
+            o["product_name"] = " ".join(toks[1:]) or o.get("product_name")
+            _mark(o)
+            changed += 1
     return changed
 
 
@@ -2221,7 +2308,14 @@ _NO_UNIT_LABEL_RE = re.compile(
     # "Neither the balance unit nor the price unit has been confirmed" (Samuel
     # 2026-11-26: Northwick W05 Slate) — the unit of the 275 balance is unknown.
     r"|neither\s+the\s+balance\s+unit"
-    r"|balance\s+unit[^.]*?(?:nor|not\s+(?:been\s+)?confirmed|unconfirmed)",
+    r"|balance\s+unit[^.]*?(?:nor|not\s+(?:been\s+)?confirmed|unconfirmed)"
+    # "Balance 380, unit not entered on warehouse count sheet … stock unit is not
+    # [confirmed]" (Samuel 2026-12-01: Mallowfen W15 — the 380 was dropped because
+    # this phrasing didn't match; now captured as an unconfirmed balance).
+    r"|unit\s+not\s+entered|no\s+unit\s+(?:was\s+)?entered"
+    r"|balance[^.]*?unit\s+not\s+entered"
+    r"|stock\s+unit\s+(?:is\s+)?(?:not(?:\s+(?:confirmed|stated|entered|labelled|labeled))?"
+    r"|unconfirmed|unknown)",
     re.IGNORECASE)
 _BAL_NUM_RE = re.compile(r"\bbalance\s+(?:is\s+)?([\d][\d,]*)\b", re.IGNORECASE)
 
@@ -2458,6 +2552,17 @@ _PACK_BASIS_RE = re.compile(
     r"|wrapped\s+in\s+sixes|in\s+sixes\b|six[\s-]?packs?\s+in\s+a\s+case"
     r"|\d+\s+six[\s-]?packs?\s+(?:in|per)\s+a?\s*case",
     re.IGNORECASE)
+# The nesting of a wrapped multipack, so the TRUE cans-per-case can be rebuilt
+# from "<n> six-packs in a case" even when the extractor flattened it to the inner
+# pack (Samuel 2026-12-01: W02 "four six-packs in a case" = 4 × 6 = 24 cans/case).
+_SIXPACK_RE = re.compile(r"\bsix[\s-]?pack|\b6[\s-]?pack", re.IGNORECASE)
+_PACKS_IN_CASE_RE = re.compile(
+    r"\b(two|three|four|five|six|seven|eight|nine|ten|twelve|\d+)\s+"
+    r"(?:six|6|two|three|four|five|\d+)[\s-]?packs?\s+(?:in|per)\s+a?\s*case",
+    re.IGNORECASE)
+_PER_PACK_PRICE_RE = re.compile(
+    r"(USD|EUR|GBP|CHF|HKD|SGD|CAD|AUD|\$|€|£)\s*([\d][\d.,]*)\s*"
+    r"per\s+(?:six[\s-]?pack|\d+[\s-]?pack|pack)", re.IGNORECASE)
 
 
 def fix_wrapped_pack_unit_price(offers: List[Dict[str, Any]], source_text: str) -> int:
@@ -2483,6 +2588,36 @@ def fix_wrapped_pack_unit_price(offers: List[Dict[str, Any]], source_text: str) 
         if not ln or not _PACK_BASIS_RE.search(ln):
             continue
         did = False
+        # Rebuild the TRUE cans-per-case from an explicit nesting the extractor
+        # flattened to the inner pack ("four six-packs in a case" = 4 × 6 = 24, not
+        # 6). Recompute per-can off the corrected pack, and pin the case price to
+        # packs × the stated per-pack amount, so a per-"can" figure that was really
+        # per six-pack (€1.88 = €11.28 ÷ 6) becomes the real €0.47 = €11.28 ÷ 24
+        # (Samuel 2026-12-01: Northbridge W02 stored 6/case + €1.88/"can").
+        _inner = 6 if _SIXPACK_RE.search(ln) else None
+        if _inner is None:
+            _mk = re.search(r"\b(\d+|two|three|four|five|six|seven|eight|ten|twelve)"
+                            r"[\s-]?pack", ln, re.IGNORECASE)
+            _inner = _wordnum(_mk.group(1)) if _mk else None
+        _mn = _PACKS_IN_CASE_RE.search(ln)
+        _packs = _wordnum(_mn.group(1)) if _mn else None
+        if _inner and _inner > 1 and _packs and _packs >= 1:
+            _true_upc = float(_inner * _packs)
+            if upc != _true_upc:
+                o["units_per_case"] = _true_upc
+                upc = _true_upc
+                did = True
+            _mp = _PER_PACK_PRICE_RE.search(ln)
+            if _mp:
+                _per_pack = _norm_amt(_mp.group(2))
+                if _per_pack:
+                    _case = round(_packs * _per_pack, 4)
+                    if _f(o.get("price_per_case")) != _case:
+                        o["price_per_case"] = _case
+                        o["price_per_case_eur"] = None
+                        did = True
+                    ppc = _case
+            per_can = round(ppc / upc, 4) if (ppc and upc) else per_can
         # A wrapped multipack is a non-substitutable format vs loose cans of the
         # same beer (source: "no substitution by loose cans"). Carry the
         # presentation into product_type so it is its own SKU/peer — matching the
@@ -2526,6 +2661,59 @@ def fix_wrapped_pack_unit_price(offers: List[Dict[str, Any]], source_text: str) 
         if "per pack" not in cc.lower() and "per six-pack" not in cc.lower():
             o["commercial_conditions"] = (cc + " | " if cc else "") + (
                 f"price quoted per pack; per-can price = case ÷ pack ({per_can:g})")
+            did = True
+        if did:
+            _mark(o)
+            changed += 1
+    return changed
+
+
+def ground_prices_to_source_line(offers: List[Dict[str, Any]], source_text: str) -> int:
+    """A per-unit price the extractor produced that does NOT appear as a money amount
+    on the row's OWN source line is untrustworthy — it bled from another row (Samuel
+    2026-12-01: Northbridge W24 Oakbarrow carried €8/bottle, the figure from W11's
+    "EUR 8 per bottle"; W08 Rookmere carried GBP 8 though its desk figure is 4.90).
+    Anchor the row to its line (by its ticket), read the amounts actually written
+    there, and when the stored per-unit is none of them: (a) if a per-case price +
+    pack sit on the line, recompute the per-unit from case ÷ pack and drop the false
+    "unit × pack ≠ case" conflict; (b) else if the line states exactly one amount,
+    adopt it. A per-unit the line DOES contain is never touched, so a genuine
+    per-bottle quote (W11's €8, with its real case-vs-bottle conflict) is preserved."""
+    if not source_text:
+        return 0
+    lines = [l.strip() for l in str(source_text).splitlines() if l.strip()]
+    changed = 0
+    for o in offers:
+        ppu = _f(o.get("price_per_unit"))
+        if ppu is None:
+            continue
+        ln = _unique_source_line(o, lines) or _row_line_by_amount(o, lines)
+        if not ln:
+            continue
+        amounts = [a for a in (_norm_amt((m.group(2) or m.group(3) or "").rstrip(".,"))
+                               for m in _SRC_PRICE_RE.finditer(ln)) if a is not None]
+        if not amounts or any(abs(a - ppu) < 0.01 for a in amounts):
+            continue                       # no amount on the line, or the figure IS there
+        ppc = _f(o.get("price_per_case")); upc = _f(o.get("units_per_case"))
+        did = False
+        if ppc is not None and upc and upc > 0 and any(abs(a - ppc) < 0.01 for a in amounts):
+            new_ppu = round(ppc / upc, 4)
+            if abs(new_ppu - ppu) > 0.001:
+                o["price_per_unit"] = new_ppu
+                o["price_per_unit_eur"] = None
+                # the per-can price now matches the case price, so the self-check's
+                # "unit × pack ≠ case" conflict was false — clear it and let the gate
+                # re-decide the review state (no real conflict remains).
+                o["error_flags"] = [f for f in (o.get("error_flags") or [])
+                                    if not (isinstance(f, str) and "does not match unit" in f.lower())]
+                o["needs_manual_review"] = False
+                did = True
+        elif len({round(a, 2) for a in amounts}) == 1 and abs(amounts[0] - ppu) > 0.001:
+            # the stored per-unit was an unsourced (bled) figure; adopt the single
+            # amount the line actually states. Leave the review state alone — a
+            # basis-unconfirmed row (W08) is still resolved downstream.
+            o["price_per_unit"] = amounts[0]
+            o["price_per_unit_eur"] = None
             did = True
         if did:
             _mark(o)
@@ -2652,6 +2840,34 @@ def assign_reference_from_source(offers: List[Dict[str, Any]],
         o["product_reference"] = tok
         _mark(o)
         changed += 1
+    # Set-difference fallback: a row the token/amount matcher could not anchor (two
+    # near-identical neighbours) is still ref-less, yet exactly one circular ticket
+    # is unclaimed and its line uniquely matches this row's identity tokens — assign
+    # it then (Samuel 2026-12-01: W21 Cedarhaven, indistinguishable from W20 by
+    # tokens and left ref-less; W21 is the only unclaimed Cedarhaven ticket).
+    claimed = {str(o.get("product_reference") or "").strip().upper() for o in offers}
+    claimed.discard("")
+    line_by_ref: Dict[str, str] = {}
+    for ln in lines:
+        mm = re.match(_LEAD, ln)
+        if mm:
+            tk = mm.group(1).upper()
+            if tk.replace("-", "") not in circ:
+                line_by_ref.setdefault(tk, ln)
+    for o in offers:
+        cur = str(o.get("product_reference") or "").strip().upper()
+        if cur and cur in lead_set:
+            continue
+        toks = [t for t in re.findall(r"[a-z0-9]+", _ident(o).lower()) if len(t) > 2]
+        if not toks:
+            continue
+        cand = [(ref, ln) for ref, ln in line_by_ref.items()
+                if ref not in claimed and all(t in ln.lower() for t in toks)]
+        if len(cand) == 1:
+            o["product_reference"] = cand[0][0]
+            claimed.add(cand[0][0])
+            _mark(o)
+            changed += 1
     return changed
 
 

@@ -52,12 +52,17 @@ _ORPHAN_GRACE_SECONDS = 180
 # Before auto-retrying a genuinely FAILED job, give Celery's own in-task retry
 # (max_retries=2, backoff up to ~2 min) time to finish so we never double-run.
 _FAILED_RETRY_GRACE_SECONDS = 300
-# A job stuck in "processing" this long has outlived the 95-min hard time-limit
-# AND the 100-min broker (acks_late) redelivery window — the worker was hard-
-# killed (OOM / Azure recycle) and nothing recovered it. Re-enqueue it (idempotent
-# re-processing rewrites one clean set). Kept past both windows so we never
-# re-run a job that is still legitimately in flight or being redelivered.
-_STUCK_PROCESSING_SECONDS = 130 * 60
+# A job stuck in "processing" this long with NO live worker on it (the active_ids
+# guard below) was hard-killed — OOM or an Azure container recycle. Recover it fast
+# instead of waiting out the 100-min broker (acks_late) redelivery window: that long
+# wait is exactly what left Valehaven on a stale "PROCESSING" for ~1h46m before a
+# fresh worker ran it in seconds (Samuel 2026-12-01). 20 min is well under the broker
+# window yet above any transient inspection blip. Safety rests on the active_ids
+# guard (never re-enqueue a job a live worker is holding) and the per-phase heartbeat
+# that keeps a progressing job's updated_at fresh; the done-guard in
+# process_document_task makes the broker's later redelivery a no-op, so recovering
+# early never double-extracts.
+_STUCK_PROCESSING_SECONDS = 20 * 60
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 

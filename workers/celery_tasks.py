@@ -110,6 +110,22 @@ def process_document_task(self, job_id: str, payload_dict: dict):
                            f"job {job_id}; bounce {_bounce + 1}")
             process_document_task.apply_async(args=[job_id, payload_dict], countdown=10)
             return {"deferred_stale_worker": True, "job_id": job_id, "bounce": _bounce + 1}
+    # A stale broker redelivery (acks_late + the 100-min visibility_timeout) of a job
+    # an earlier run or the stall-sweeper already completed must not re-extract it —
+    # that would burn OpenAI credits again and risk a duplicate write (Samuel
+    # 2026-12-01: Valehaven, recovered by a lowered sweeper threshold, would otherwise
+    # be re-run when the broker later redelivered the dead worker's unacked message).
+    # The job_id is stable across redeliveries, so a "done" result with products is
+    # the authoritative signal to ignore the stale copy.
+    try:
+        if redis_manager.get_job_status(job_id) == "done":
+            _done = redis_manager.get_job_result(job_id)
+            if _done and len(_done.get("products", []) or []) > 0:
+                logger.info(f"job {job_id}: already done "
+                            f"({len(_done.get('products', []))} products) — ignoring stale redelivery")
+                return {"skipped": "already done", "job_id": job_id}
+    except Exception:
+        pass
     try:
         logger.info(f"Celery processing started for JobID: {job_id}")
         redis_manager.set_job_status(job_id, "processing")
@@ -239,7 +255,7 @@ def worker_code_probe():
         pass
     return {
         "host": socket.gethostname(),
-        "build": "recon86",
+        "build": "recon87",
         "my_epoch": _MY_EPOCH,
         "current_epoch": _cur_epoch,
         "is_current": (_MY_EPOCH is not None and _MY_EPOCH == _cur_epoch),

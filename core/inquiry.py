@@ -113,7 +113,14 @@ _STRONG_BUY = re.compile(r"""(?ix)
         can \s+ (?: you | we ) \s+ source                         |
         could \s+ you \s+ source                                  |
         (?: a \s+ )? (?: customer | client | buyer ) \s+
-            (?: wants? | needs? | is \s+ looking | requires? | seeks? ) |
+            (?: wants? | needs? | is \s+ looking | seeks?
+                # "customer requires 90 cases of X" is a buy request, but "customer
+                # requires wrapped packs / sealed cartons / loose bottles" is a
+                # PACKAGING stipulation on a sell offer, not a buy line (Samuel
+                # 2026-12-01: Northbridge W02 "Customer requires wrapped packs").
+                | requires? \b (?! \s+ (?: wrapped | unwrapped | loose | individual
+                                       | \w* packs? | packaging | packed | labell?ed
+                                       | cartoned | sealed | boxed ) \b ) ) |
         (?: looking | wishing | wanting ) \s+ to \s+ buy          |
         (?: we | i ) \s+ (?: want | wish | need ) \s+ to \s+ (?: buy | purchase | source ) |
         wanted \s*:                                               |

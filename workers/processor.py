@@ -3059,6 +3059,13 @@ def _reconcile_text_offer(offers: list, source_text: str, job_id: str) -> None:
     changed += _rec.repair_case_prices_from_source(offers, src)
     changed += _rec.fix_currency_from_source_line(offers, src)
     changed += _rec.resolve_supplier_as_brand(offers, src)
+    changed += _rec.fix_filler_brand(offers, src)               # filler brand ("Same") → real brand (W02)
+    # Anchor every row to its OWN ticket EARLY, so the quantity / price / basis
+    # passes below resolve a row by its exact source line instead of fuzzy tokens —
+    # the only safe way to tell near-identical neighbours apart (W20 vs W21).
+    changed += _rec.fix_mislabeled_product_reference(offers, src)  # circular id stored as a ref → re-derive ticket
+    changed += _rec.assign_reference_from_source(offers, src)      # empty ref → own ticket (set-diff fallback for W21)
+    changed += _rec.ground_prices_to_source_line(offers, src)      # per-unit bled from another row → re-ground (W24/W08)
     changed += _rec.fix_quantity_from_source(offers, src)
     changed += _rec.recover_tab_table_fields(offers, src)
     changed += _rec.fix_inner_box_from_text(offers, src)
@@ -3085,8 +3092,6 @@ def _reconcile_text_offer(offers: list, source_text: str, job_id: str) -> None:
     changed += _rec.flag_lot_total_conflict(offers, src)         # declared total ≠ breakdown
     changed += _rec.flag_unlabeled_quantity_balance(offers, src) # balance with no unit label → review
     changed += _rec.fix_wrapped_pack_unit_price(offers, src)     # wrapped six-pack → per-can price (no false conflict)
-    changed += _rec.fix_mislabeled_product_reference(offers, src)  # circular id stored as a row's ref → re-derive ticket
-    changed += _rec.assign_reference_from_source(offers, src)      # empty ref → read the row's own ticket from its line
     changed += _rec.clear_contradictory_currency_flag(offers, src)  # drop stale "normalized to EUR" on non-EUR
     changed += _rec.flag_unstated_price_basis(offers, src)
     changed += _rec.flag_absent_price_basis(offers, src)
@@ -3222,6 +3227,20 @@ def _sync_basis_from_twin(offers: list, job_id: str) -> None:
     _refresh_selfcheck(job_id, "")
 
 
+def _heartbeat(job_id: str) -> None:
+    """Advance the intake row's updated_at while a job is mid-flight, so the UI shows
+    live progress instead of a frozen "processing" pill AND the stall watchdog (which
+    ages against updated_at) can tell a progressing job from a hard-killed one (Samuel
+    2026-12-01: Valehaven sat on a stale "PROCESSING" for ~1h46m after its worker died,
+    then was only recovered by the 100-min broker redelivery). Best-effort — never
+    raises into the pipeline."""
+    try:
+        from core.intake_log import update_intake
+        update_intake(job_id, status="processing")
+    except Exception:
+        pass
+
+
 async def process_offer(payload, job_id: str):
     try:
         uid = str(uuid.uuid4())
@@ -3299,6 +3318,7 @@ async def process_offer(payload, job_id: str):
             try:
                 extracted_data = await extract_offer(payload.text_body or "")
                 logger.info(f"Text extraction completed for job {job_id}")
+                _heartbeat(job_id)
                 if isinstance(extracted_data, dict) and 'products' in extracted_data:
                     products_list = extracted_data['products']
                     logger.info(f"Found {len(products_list)} products in text")
@@ -3392,6 +3412,7 @@ async def process_offer(payload, job_id: str):
 
                         if file_extracted:
                             logger.info(f"File extraction completed for {file_name}")
+                            _heartbeat(job_id)
 
                             # Capture the raw document text so the
                             # deterministic-defaults pass later can parse
@@ -3620,6 +3641,7 @@ async def process_offer(payload, job_id: str):
 
         if all_products:
             logger.info(f"Processing {len(all_products)} products from Excel for job {job_id}")
+            _heartbeat(job_id)
 
             for idx, product_data in enumerate(all_products):
                 try:
