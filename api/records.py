@@ -157,6 +157,35 @@ def _parse_search_tokens(raw: str):
 _WINDOW_DAYS = {"1M": 30, "3M": 90, "6M": 182, "12M": 365, "24M": 730, "ALL": None}
 
 
+# ── Supplier resolution (reader-agnostic, enforced at READ time) ──────────
+# A row the extractor affirmatively stamped as having an UNIDENTIFIED seller
+# ("Not Found") is NOT commercially quotable: a buyer cannot purchase from a
+# supplier the system could not name. Such a row must never set a Best Price,
+# count toward the 2+-supplier comparison gate, or anchor a benchmark/alert.
+# Enforcing this when the surfaces are READ (not only when a row is written)
+# heals every such row already in the database — including those stored before
+# supplier resolution existed — with no reprocessing and no edits to stored
+# data. (Samuel recon86: the Moor NW_obN.txt supplier="Not Found" €12 row was
+# the only unflagged row in its group and so became the live best price.)
+#
+# SCOPE: this targets the affirmative sentinel string only. A simply-absent
+# supplier_name (None / "") keeps its long-standing behaviour — it still counts
+# via the sender_email/'' fallback and can still anchor a historical benchmark —
+# so this change does not alter any previously-accepted price/date semantics.
+_UNIDENTIFIED_SUPPLIER_SENTINELS = {
+    "not found", "notfound", "not-found", "unknown", "n/a", "na", "none", "-", "?",
+}
+
+
+def _is_unidentified_supplier(row) -> bool:
+    """True only when supplier_name is a non-empty sentinel marking the seller
+    as unidentified (e.g. 'Not Found'). Absent (None/'') is NOT unidentified."""
+    sn = getattr(row, "supplier_name", None)
+    if sn is None:
+        return False
+    return str(sn).strip().lower() in _UNIDENTIFIED_SUPPLIER_SENTINELS
+
+
 @router.get("/benchmarks")
 async def get_benchmarks(
     window: str = Query("12M", description="Time window: 1M | 3M | 6M | 12M | 24M | ALL"),
@@ -247,6 +276,13 @@ async def get_benchmarks(
         # same EAN + incoterm + location is ONE peer even if shade/range/name
         # differ, so the All Offers "12M LOW" badge and Best Prices describe the
         # SAME peer. Falls back to the attribute key when no valid EAN.
+        # A row whose seller is affirmatively unidentified ("Not Found") is not
+        # quotable and must not anchor a historical benchmark low/average or
+        # sample count — same read-time rule as Best Prices and alerts. This
+        # heals stored rows (e.g. the Moor NW_obN.txt "Not Found" €12) without
+        # reprocessing. An absent supplier keeps its legacy benchmark behaviour.
+        if _is_unidentified_supplier(r):
+            continue
         key = peer_group_id_from_ean(r.ean_code, r.incoterm, r.location, r.custom_status, r.perfume_format, r.retail_state) or peer_group_id(
             r.brand, r.product_name,
             unit_volume_ml=r.unit_volume_ml,
@@ -643,68 +679,22 @@ async def get_best_prices(
     """
     from sqlalchemy import case, cast, String
 
-    # Build a subquery that counts distinct suppliers per product group.
-    # Incoterm is part of the group key so an EXW €20 and DAP €21 offer for
-    # the same product don't get lined up as apples-to-apples comparisons.
-    # NOTE: sub_category is deliberately NOT a grouping key. It is a free-form
-    # label that suppliers populate inconsistently (e.g. one puts "EDT"/"EDP"
-    # in it, another leaves it null), which would split the same product from
-    # two suppliers into separate 1-supplier groups and drop it from Best
-    # Prices entirely (Samuel: YSL Midnight Halo). The real physical-SKU split
-    # happens later via sku_identity, which carries the actual discriminators.
-    # Product identity for the pre-filter: the EAN when present, else the
-    # product name. Suppliers format names inconsistently ("Angel Fantasm" vs
-    # "Angel Fantasm Tester"), which split the SAME product (same EAN) into two
-    # 1-supplier groups and dropped it from Best Prices (Samuel: Mugler EAN
-    # 3614274085518 showed only one of two suppliers). EAN-primary keeps them
-    # together; the fine split still happens downstream via sku_identity.
-    _prod_ident = func.coalesce(
-        func.nullif(OfferItemDB.ean_code, ''),
-        func.lower(func.coalesce(OfferItemDB.product_name, '')),
-    )
-    # Incoterm is DELIBERATELY NOT part of this pre-filter. Its only job is to
-    # pick out SKUs that have 2+ suppliers so the comparison is worth showing;
-    # the apples-to-apples separation (EXW €20 vs DAP €21) happens downstream
-    # in peer_group_id, which keys on incoterm + location. Including incoterm
-    # here dropped a genuine current offer whose incoterm had only one supplier
-    # (Samuel: Hennessy VS 1L — the current DAP/URD offer vanished while a
-    # 7-month-old EXW pair led the card). Now that supplier's offer enters the
-    # SKU and surfaces as its own DAP peer group alongside the EXW peer.
-    group_cols = [
-        _prod_ident,
-        func.coalesce(OfferItemDB.unit_volume_ml, 0),
-        func.lower(func.coalesce(OfferItemDB.category, '')),
-        func.lower(func.coalesce(OfferItemDB.brand, '')),
-    ]
-
-    multi_supplier_subq = (
-        db.query(
-            _prod_ident.label("pn"),
-            func.coalesce(OfferItemDB.unit_volume_ml, 0).label("vol"),
-            func.lower(func.coalesce(OfferItemDB.category, '')).label("cat"),
-            func.lower(func.coalesce(OfferItemDB.brand, '')).label("brand"),
-            func.count(func.distinct(
-                func.coalesce(OfferItemDB.supplier_name, OfferItemDB.sender_email, '')
-            )).label("supplier_count")
-        )
-        .group_by(*group_cols)
-        .having(
-            func.count(func.distinct(
-                func.coalesce(OfferItemDB.supplier_name, OfferItemDB.sender_email, '')
-            )) >= 2
-        )
-        .subquery()
-    )
-
+    # Candidate universe: every priced offer. The 2+-supplier comparison gate
+    # used to run in SQL on a RAW key — coalesce(EAN, lower(name)) + volume +
+    # lower(category) + lower(brand). That raw key scattered ONE product across
+    # separate buckets whenever two suppliers (or two LLM passes over the same
+    # text) spelled the brand/name differently or left the free-form `category`
+    # column null. Concretely (Samuel recon86): Ashmere 'Rowan' / 'Ferry Whisky
+    # 700 ml 46%' with category=NULL and Northwick 'Rowan Ferry' / 'Whisky' with
+    # category='Spirits' never landed in the same bucket, so each counted as a
+    # single-supplier group and Best Prices showed only one supplier even though
+    # BOTH rows share one sku_identity ('wines_spirits|rowan ferry whisky|…').
+    # The genuine multi-supplier test now runs in Python on the NORMALISED
+    # sku_identity roll-up below — the exact identity get_benchmarks already
+    # groups on — so Best Prices and the benchmark agree on who competes with
+    # whom. Grouping moved to Python; the SQL layer only strips unpriced rows.
     query = (
         db.query(OfferItemDB)
-        .join(
-            multi_supplier_subq,
-            (_prod_ident == multi_supplier_subq.c.pn) &
-            (func.coalesce(OfferItemDB.unit_volume_ml, 0) == multi_supplier_subq.c.vol) &
-            (func.lower(func.coalesce(OfferItemDB.category, '')) == multi_supplier_subq.c.cat) &
-            (func.lower(func.coalesce(OfferItemDB.brand, '')) == multi_supplier_subq.c.brand)
-        )
         # Zero / null EUR prices are not actionable and must not surface as
         # "€0.00" offers in Best Prices or its benchmark history (Samuel: the
         # Baileys €0.00 rows). They are flagged "Unusable: no price" elsewhere.
@@ -1003,6 +993,11 @@ async def get_best_prices(
                            if not _is_expired(r)
                            and not r.needs_manual_review
                            and not getattr(r, 'superseded_by_uid', None)
+                           # A row whose seller is unidentified ("Not Found")
+                           # is not quotable and must never be the trusted best
+                           # (Samuel recon86: the Moor "Not Found" €12 row was
+                           # the only unflagged row and so won the headline).
+                           and not _is_unidentified_supplier(r)
                            and _within_actionable_window(r)]
             # Historical fallback — rows that would be eligible if not for
             # the ≤60-day actionable window. Used so a peer whose only
@@ -1013,16 +1008,26 @@ async def get_best_prices(
             historical_rows = [r for r in pg_sorted
                                if not _is_expired(r)
                                and not r.needs_manual_review
-                               and not getattr(r, 'superseded_by_uid', None)]
+                               and not getattr(r, 'superseded_by_uid', None)
+                               and not _is_unidentified_supplier(r)]
+            # Ultimate display fallback still prefers a row with a named seller
+            # over an unidentified one, so best_supplier can only read
+            # "Not Found" for a peer that has no identifiable seller at all.
+            _resolved_sorted = [r for r in pg_sorted
+                                if not _is_unidentified_supplier(r)]
             best_row = (active_rows[0] if active_rows
-                        else (historical_rows[0] if historical_rows else pg_sorted[0]))
+                        else historical_rows[0] if historical_rows
+                        else _resolved_sorted[0] if _resolved_sorted
+                        else pg_sorted[0])
             entry = {
                 "peer_group_id": pg_key,
                 "incoterm": head.incoterm,
                 "location": head.location,
                 "is_qualified": qualified,
                 "has_active_offers": len(active_rows) > 0,
-                "supplier_count": len({(r.supplier_name or r.sender_email or '') for r in pg_rows}),
+                "supplier_count": len({(r.supplier_name or r.sender_email or '')
+                                       for r in pg_rows
+                                       if not _is_unidentified_supplier(r)}),
                 "best_price_eur": best_row.price_per_unit_eur,
                 "best_uid": best_row.uid,
                 "best_supplier": best_row.supplier_name,
@@ -1045,7 +1050,14 @@ async def get_best_prices(
                                   p["best_price_eur"] or float('inf')))
 
         head_row = rows_in[0]
-        supplier_count = len({(r.supplier_name or r.sender_email or '') for r in rows_in})
+        # Distinct IDENTIFIED sellers only — an affirmatively-unidentified
+        # ("Not Found") row does not make a product "multi-supplier". This both
+        # de-pollutes the count and drives the 2+-supplier comparison gate
+        # applied after the roll-up (Samuel recon86). An absent supplier keeps
+        # its legacy '' bucketing.
+        supplier_count = len({(r.supplier_name or r.sender_email or '')
+                              for r in rows_in
+                              if not _is_unidentified_supplier(r)})
 
         # EAN conflict rule: when two suppliers disagree on the EAN for
         # the same-attribute SKU, we DO NOT surface a SKU-level headline
@@ -1116,6 +1128,14 @@ async def get_best_prices(
             "headline_is_stale": headline_is_stale,
             "peers": peers,
         })
+
+    # Multi-supplier comparison gate, now applied AFTER the normalised roll-up
+    # instead of before it in SQL: keep only products with 2+ distinct resolved
+    # sellers. A product that is really single-supplier — or whose only "second
+    # supplier" was an unattributed row — correctly drops out here, while two
+    # suppliers who spelled the same product differently (Rowan: Ashmere vs
+    # Northwick) are now reconciled by sku_identity first and kept (recon86).
+    grouped_list = [g for g in grouped_list if g["supplier_count"] >= 2]
 
     # Final stable sort so ?skip=0 and ?skip=24 slice a consistent order
     # across calls — defaultdict iteration preserves insertion order, but the

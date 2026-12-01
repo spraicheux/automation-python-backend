@@ -197,6 +197,17 @@ def list_alerts(
                 return False
             if getattr(r, "needs_manual_review", False):
                 return False
+            # A row whose seller is affirmatively unidentified ("Not Found") is
+            # not a quotable offer and must neither announce a new best price nor
+            # anchor a prior-best — same read-time rule as Best Prices and
+            # benchmarks, so a row stored before supplier resolution existed
+            # stops driving alerts without any reprocessing (Samuel recon86). An
+            # absent supplier (None/"") keeps its long-standing alert behaviour.
+            _sn = getattr(r, "supplier_name", None)
+            if _sn is not None and str(_sn).strip().lower() in (
+                    "not found", "notfound", "not-found", "unknown", "n/a",
+                    "na", "none", "-", "?"):
+                return False
             if r.offer_date is None:
                 return False
             # R-07: a row the supplier explicitly superseded is not an
