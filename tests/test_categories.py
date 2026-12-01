@@ -210,4 +210,6 @@ class TestPeerGroupInheritsCategoryDiscriminators:
         # search and the "all Dior Sauvage" roll-up.
         edt = product_family_id("Dior", "Sauvage")
         edp = product_family_id("Dior", "Sauvage")
-        assert edt == edp == "dior|sauvage"
+        # product_family_id merges brand+name into one space-joined token stream
+        # (recon77-80), so the boundary between brand and name doesn't change the key.
+        assert edt == edp == "dior sauvage"
