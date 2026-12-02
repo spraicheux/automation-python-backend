@@ -4142,6 +4142,16 @@ async def process_offer(payload, job_id: str):
                         "incoterm": o.incoterm,
                         "location": o.location,
                         "commercial_conditions": o.commercial_conditions,
+                        # recon89 (Samuel 2026-12-02): this inline self-check is a
+                        # SECOND reconciliation writer alongside _refresh_selfcheck,
+                        # and it used to omit the ticket reference — so reconcile's
+                        # ref-match (Pass 0 / Pass 0b) was DEAD here and a
+                        # price-on-request / basis-unconfirmed row (Rookmere W08)
+                        # was falsely reported "no source line / over-split" whenever
+                        # this writer ran last. Pass the ref so BOTH writers agree
+                        # and the W08-class phantom can never come back by ordering.
+                        "product_reference": o.product_reference,
+                        "supplier_reference": o.supplier_reference,
                     } for o in _orm_rows]
                     # Tier-2 source↔row reconcile only for a pure text offer (needs
                     # the source lines); the field-accuracy check runs on EVERY
