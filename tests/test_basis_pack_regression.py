@@ -757,8 +757,12 @@ def test_backstop_dialect_reads_desk_sheet_refs():
     assert _match_header("commercial figure", _FREETEXT_SYNONYMS) == "_price_value"
     assert _match_header("what is on the floor", _FREETEXT_SYNONYMS) == "product_name"
     assert _match_header("handover", _FREETEXT_SYNONYMS) == "incoterm"
-    # OFF by default: a normal sheet never picks up this dialect
-    assert _match_header("commercial figure") is None
+    # OFF by default: a normal sheet never picks up the free-text dialect.
+    # (recon90 made "figure" a default price synonym so the Desk-slips "Figure"
+    # column routes deterministically, so "commercial figure" now resolves in the
+    # default dict too — test the dialect-off property with a free-text-only
+    # column that has no default collision.)
+    assert _match_header("what is on the floor") is None
 
 
 def test_reconciler_matches_by_ticket_ref_not_only_price():

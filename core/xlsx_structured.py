@@ -664,7 +664,12 @@ _BARE_NUM_RE = re.compile(r'(\d[\d,]*(?:\.\d+)?)')
 # or per case?") — never guess a basis; retain the amount as-quoted + review.
 _AMBIG_BASIS_RE = re.compile(
     r'basis\s*(?:not\s*stated|unclear|unknown|unspecified|\?)|'
-    r'per\s+\w+\s+or\s+per\s+\w+|not\s*stated[^.]*basis', re.IGNORECASE)
+    r'per\s+\w+\s+or\s+per\s+\w+|not\s*stated[^.]*basis|'
+    # The supplier disclaims which unit the amount applies to (Valehaven B05
+    # "Neither the balance unit nor the unit to which the amount applies has
+    # been confirmed"): the per-unit basis is NOT fixed — twin of text W08.
+    r'unit\s+to\s+which\s+the\s+(?:amount|price|figure|quotation)\s+applies',
+    re.IGNORECASE)
 _CASE_WORDS = {"case", "cases", "cs", "carton", "cartons", "ctn"}
 
 
@@ -1181,7 +1186,10 @@ def extract_structured_products(file_path: str,
                     # the per/slash form missed — the 9 is the box size.
                     _ibm = re.search(
                         r"(\d[\d,]*)\s*(?:pieces?|pcs?|candles?|units?)\s*(?:/|per)\s*inner"
-                        r"|inner\s*box(?:es)?\s*of\s*(\d[\d,]*)",
+                        # "inner box(es) of N" AND the colon/space form "Inner box:
+                        # 7 candles" / "inner box 7" (Valehaven B03) — the N after
+                        # the words is the box size.
+                        r"|inner\s*box(?:es)?\s*(?:of\s+|:\s*)(\d[\d,]*)",
                         str(val), re.IGNORECASE)
                     if _ibm:
                         innerbox_pieces = _num_thousands(_ibm.group(1) or _ibm.group(2))
@@ -1401,19 +1409,30 @@ def extract_structured_products(file_path: str,
                     and prod.get("price_per_case") is None
                     and prod.get("price_per_unit") is None):
                 _mnc = re.search(r"\b(EUR|USD|GBP|CHF|HKD|SGD)\s*/\s*(?:case|cases|cs)\b"
-                                 r"|in\s+(EUR|USD|GBP|CHF|HKD|SGD)\s*/\s*(?:case|cs)",
+                                 r"|in\s+(EUR|USD|GBP|CHF|HKD|SGD)\s*/\s*(?:case|cs)"
+                                 # Currency + "per case" stated in WORDS, with an
+                                 # optional descriptor between ("EUR 12 goods per
+                                 # case", Valehaven C05; "the Figure column … is EUR
+                                 # per case", B06). Period-bounded + short window so
+                                 # it cannot cross into another clause.
+                                 # (?:[^.]|\.(?=\d)) allows a decimal point inside
+                                 # the amount ("12.00") but still stops at a
+                                 # sentence-ending period, so the window can't bleed
+                                 # into the next clause.
+                                 r"|\b(EUR|USD|GBP|CHF|HKD|SGD)\b(?:[^.]|\.(?=\d)){0,22}?\bper\s+(?:case|cases|cs|carton)\b",
                                  row_text, re.IGNORECASE)
-                _mnu = re.search(r"\b(EUR|USD|GBP|CHF|HKD|SGD)\s*/\s*(?:bottle|btl|can|unit|piece|pc)\b",
+                _mnu = re.search(r"\b(EUR|USD|GBP|CHF|HKD|SGD)\s*/\s*(?:bottle|btl|can|unit|piece|pc)\b"
+                                 r"|\b(EUR|USD|GBP|CHF|HKD|SGD)\b(?:[^.]|\.(?=\d)){0,22}?\bper\s+(?:bottle|bottles|btl|can|cans|unit|piece|pc)\b",
                                  row_text, re.IGNORECASE)
                 if _mnc:
                     prod["price_per_case"] = price_value
                     if not prod.get("currency"):
-                        prod["currency"] = (_mnc.group(1) or _mnc.group(2)).upper()
+                        prod["currency"] = (_mnc.group(1) or _mnc.group(2) or _mnc.group(3)).upper()
                     price_value = None
                 elif _mnu:
                     prod["price_per_unit"] = price_value
                     if not prod.get("currency"):
-                        prod["currency"] = _mnu.group(1).upper()
+                        prod["currency"] = (_mnu.group(1) or _mnu.group(2)).upper()
                     price_value = None
             if price_value is not None and not basis_ambiguous and _AMBIG_BASIS_RE.search(row_text):
                 basis_ambiguous = True
@@ -1670,11 +1689,20 @@ def extract_structured_products(file_path: str,
             # do not count quantity twice", Samuel 2026-11-23 Belle Rive) must not
             # add its quantity again: keep the price so both options stay visible,
             # but count the stock once.
-            if qty_val is not None and re.search(
+            if (qty_val is not None and re.search(
                     r"same\s+(?:physical\s+)?lot|same\s+\S+\s+parcel|same\s+parcel"
                     r"|do\s+not\s+count\b.*\btwice|do\s+not\s+add\b.*\bstock"
                     r"|two\s+delivery\s+options|price\s+on\s+(?:the\s+)?line\s+above",
-                    row_text, re.IGNORECASE):
+                    row_text, re.IGNORECASE)
+                    # NOT a duplicate-row marker when the note is a superseded /
+                    # replacement PRICE on one parcel (Valehaven C10 "Previous quote
+                    # EUR 48/case cancelled. This EUR 57 quote is the replacement for
+                    # the same parcel, not additional stock"): there is no second
+                    # row to de-duplicate, only a price correction — keep the stock.
+                    and not re.search(
+                        r"replacement|replaces?\b|previous\s+quote|cancel"
+                        r"|supersed|withdrawn|former\s+quote",
+                        row_text, re.IGNORECASE)):
                 _cc_sl = prod.get("commercial_conditions") or ""
                 if ("same physical lot" not in _cc_sl.lower()
                         and "counted once" not in _cc_sl.lower()):
@@ -1835,12 +1863,19 @@ def extract_structured_products(file_path: str,
             # (a0) Stock unit NOT labelled by the source → the count stands but the
             #      unit is unknown; never silently assume "cases" (Alder S03
             #      "Balance: 360 … Warehouse did not label quantity unit").
-            if re.search(r"did\s+not\s+label|unit\s+not\s+(?:labelled|labeled|stated|given)"
+            if re.search(r"did\s+not\s+(?:label|record|note|capture|state)"
+                         r"|unit\s+not\s+(?:labelled|labeled|stated|given|confirmed|recorded)"
                          r"|quantity\s+unit\s+(?:unknown|unclear|not\s+stated|missing)"
                          r"|no\s+quantity\s+unit|unlabel"
                          # "Count supplied without a unit. Warehouse cannot confirm
                          # whether 480 refers to bars or cartons" (Ashmere A09).
-                         r"|without\s+a\s+unit|cannot\s+confirm\s+whether\s+\d",
+                         r"|without\s+a\s+unit|cannot\s+confirm\s+whether\s+\d"
+                         # "Do not assume bars or cases for that count" (Valehaven
+                         # B04); "Neither the balance unit …" (B05) — the balance
+                         # unit is explicitly unconfirmed.
+                         r"|do\s*n(?:o|')t\s+assume\s+(?:bars?|cases?|units?|the\s+unit)"
+                         r"|neither\s+the\s+\w+\s+unit\b"
+                         r"|balance\s+unit[^.]{0,40}(?:not|never|un)\w*\s*(?:confirm|state|label|record)",
                          row_text, re.IGNORECASE):
                 _n = (prod.get("quantity_case") or prod.get("quantity_bottles")
                       or prod.get("quantity_pallets"))
@@ -1884,6 +1919,44 @@ def extract_structured_products(file_path: str,
                     prod["commercial_conditions"] = (_cc + " | " if _cc else "") + _nt
                 except (TypeError, ValueError, ZeroDivisionError):
                     pass
+
+            # (a1b) Price stated ONLY as "CUR N per (retail) six-pack" in the note,
+            #       with an EMPTY price column and an "N six-packs / case" pack
+            #       (Valehaven A02 "4 retail six-packs / case … EUR 2.94 per retail
+            #       six-pack. Wrapped sixes; loose cans cannot replace this format").
+            #       Case = N × six-pack; per can = case / (N × 6). Store the pack as
+            #       total CANS so the per-can price is consistent (no (c) conflict),
+            #       keep the wrapped-format note, and flag (price lifted from a note,
+            #       non-standard format).
+            if (prod.get("price_per_case") is None and prod.get("price_per_unit") is None
+                    and prod.get("units_per_case")):
+                _m6 = re.search(
+                    r"(EUR|USD|GBP|CHF|€|\$|£)?\s*(\d[\d.,]*)\s*(?:per|/)\s*"
+                    r"(?:retail\s+)?(?:six[\s-]?pack|6[\s-]?pack|wrapped\s+six)",
+                    row_text, re.IGNORECASE)
+                if _m6:
+                    try:
+                        _n6b = float(prod["units_per_case"])          # six-packs/case
+                        _sp6 = float(_m6.group(2).replace(",", "."))
+                        _c6 = (_m6.group(1) or prod.get("currency") or "")
+                        _c6 = {"€": "EUR", "$": "USD", "£": "GBP"}.get(_c6, _c6.upper())
+                        if _n6b > 0:
+                            prod["price_per_case"] = round(_sp6 * _n6b, 4)
+                            prod["units_per_case"] = _n6b * 6          # total cans
+                            prod["price_per_unit"] = round(prod["price_per_case"] / (_n6b * 6), 4)
+                            if _c6 and not prod.get("currency"):
+                                prod["currency"] = _c6
+                            prod["bottle_or_can_type"] = prod.get("bottle_or_can_type") or "can"
+                            _cc6 = str(prod.get("commercial_conditions") or "")
+                            if "six-pack" not in _cc6.lower() and "6-pack" not in _cc6.lower():
+                                prod["commercial_conditions"] = (_cc6 + " | " if _cc6 else "") + (
+                                    f"price stated per six-pack ({(_c6 + ' ') if _c6 else ''}{_sp6:g}); "
+                                    f"case = {int(_n6b)} × {_sp6:g} = {prod['price_per_case']:g} "
+                                    f"({int(_n6b * 6)} cans); wrapped sixes — loose cans cannot substitute")
+                            _flag("price taken from the note (per six-pack); wrapped-six "
+                                  "format — confirm")
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        pass
 
             # (a2) Retail SET sold intact with no outer case (Ashmere A08 Mica "16
             #      intact sets … EUR 24 per set … Sell intact only. No outer case
@@ -1987,6 +2060,35 @@ def extract_structured_products(file_path: str,
                     _flag("prices conflict (case price ≠ unit × pack) — confirm which applies")
             except (TypeError, ValueError):
                 pass
+            # (c4) A per-case price in the column AND a separate per-bottle price in
+            #      the note for the SAME offer, with no priority (Valehaven A07
+            #      "EUR 48/case … also confirms EUR 9 per bottle … no priority
+            #      between the two quotations"). 48/6 = 8 ≠ 9 → the two quotations
+            #      disagree; surface both and flag (mirrors the text twin W11
+            #      Gorsehaven, review=True). Only when the per-bottle is not already
+            #      a field (that case is (c)).
+            if (_pc and _uc and _pu is None):
+                _altpb = re.search(
+                    r"(?:also\s+(?:confirm|offer|quot|stat)\w*|alternativ\w*|or\b)[^.]*?"
+                    r"(?:EUR|USD|GBP|CHF|HKD|SGD|€|\$|£)?\s*(\d[\d.,]*)\s*(?:/|per)\s*bottle",
+                    row_text, re.IGNORECASE)
+                if _altpb:
+                    try:
+                        _stb = float(_altpb.group(1).replace(",", "."))
+                        _impl = float(_pc) / float(_uc)
+                        if abs(_impl - _stb) > max(0.02, _impl * 0.02):
+                            _cur4 = prod.get("currency") or ""
+                            _flag(f"two quotations disagree: {(_cur4 + ' ') if _cur4 else ''}"
+                                  f"{float(_pc):g}/case (= {_impl:g}/bottle) vs stated "
+                                  f"{_stb:g}/bottle — confirm which applies")
+                            _cc4 = str(prod.get("commercial_conditions") or "")
+                            if "two quotations" not in _cc4.lower() and "per bottle (no priority" not in _cc4.lower():
+                                prod["commercial_conditions"] = (_cc4 + " | " if _cc4 else "") + (
+                                    f"supplier also quoted {(_cur4 + ' ') if _cur4 else ''}{_stb:g} "
+                                    f"per bottle (no priority); differs from {float(_pc):g}/case ÷ "
+                                    f"{int(float(_uc))}")
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        pass
             # (c2) Price basis UNCONFIRMED: the source states an amount but says it
             #      does not identify the pricing unit (Ashmere A06 Slate "GBP 72 …
             #      Packing is descriptive only. The quotation does not identify its
@@ -2015,6 +2117,14 @@ def extract_structured_products(file_path: str,
             if re.search(r"customs\s+(?:status\s+)?not\s+(?:supplied|stated|confirmed|given)",
                          row_text, re.IGNORECASE):
                 _flag("customs status not supplied — confirm before quoting")
+            # (c3b) Customs status PENDING / no T1-T2 confirmation (Valehaven B09
+            #       "Customs pending. No T1/T2 confirmation."): the customs basis is
+            #       not settled — flag before quoting, don't read a tier off it.
+            if re.search(r"customs?\s+(?:status\s+)?(?:pending|unconfirmed|not\s+confirmed|not\s+agreed)"
+                         r"|no\s+t1\s*/?\s*t2(?:\s+confirmation)?"
+                         r"|t1\s*/?\s*t2\s+(?:pending|unconfirmed|not\s+confirmed)",
+                         row_text, re.IGNORECASE):
+                _flag("customs status pending — no T1/T2 confirmation; confirm before quoting")
             # (d) A declared total that disagrees with its own lot/BBD breakdown.
             #     Two source dialects, BOTH must be caught (Samuel 2026-11-27):
             #       • "102 cases declared … 80 cs + 24 cs" (Alder W02)
@@ -2045,11 +2155,20 @@ def extract_structured_products(file_path: str,
             #     B09 Hearth, Northwick W22 Moor both expired 25 Nov for a 26 Nov
             #     circular, yet showed green). Keep the row visible for reference,
             #     flag it, exclude it from active comparisons.
-            _mexp = re.search(
-                r"\bexpired\b[^.]*?(\d{1,2}\s+[A-Za-z]+\s+20\d\d|\d{4}-\d\d-\d\d)"
-                r"|has\s+not\s+been\s+renewed|no\s+renewal", row_text, re.IGNORECASE)
-            if _mexp:
-                _edate = (_mexp.group(1) or "").strip() if _mexp.lastindex else ""
+            # A not-renewed / expired clause fires the rule; the date is read
+            # from "expired <date>" OR "valid (only) through/until <date>" (the
+            # latter + "Not renewed", Valehaven C09 "valid only through 30
+            # November 2026. Not renewed"; also bare "Not renewed", which the old
+            # "has not been renewed" / "no renewal" wording missed).
+            _not_renewed = re.search(
+                r"\bnot\s+(?:been\s+)?renewed\b|\bno\s+renewal\b|\bnever\s+renewed\b"
+                r"|\bexpired\b", row_text, re.IGNORECASE)
+            _exp_date = re.search(
+                r"(?:\bexpired\b|valid\s+(?:only\s+)?(?:through|until|till|to))\s+"
+                r"(\d{1,2}\s+[A-Za-z]+\s+20\d\d|\d{4}-\d\d-\d\d)",
+                row_text, re.IGNORECASE)
+            if _not_renewed:
+                _edate = (_exp_date.group(1) or "").strip() if _exp_date else ""
                 _flag(f"offer expired{(' ' + _edate) if _edate else ''} and not "
                       f"renewed — stale; excluded from active comparisons, "
                       f"retained for reference")
@@ -2081,6 +2200,21 @@ def extract_structured_products(file_path: str,
                 _dper = _mdep.group(3) or "case"
                 _add_cond(f"refundable deposit {(_dcur + ' ') if _dcur else ''}"
                           f"{_mdep.group(2)} per {_dper} — separate from the goods price")
+            else:
+                # Deposit with the amount AFTER the word ("container deposit EUR
+                # 3.60/case is additional", Valehaven C05) — the amount-first
+                # pattern above misses it.
+                _mdep2 = re.search(
+                    r"(?:refundable\s+)?(?:container\s+)?deposit\s+"
+                    r"([€$£]|eur|usd|gbp|chf)?\s*(\d[\d.,]*)\s*(?:[€$£]|eur|usd|gbp|chf)?"
+                    r"\s*(?:(?:/|per)\s*(case|cs|bottle|btl|unit))?",
+                    row_text, re.IGNORECASE)
+                if _mdep2:
+                    _dc2 = (_mdep2.group(1) or prod.get("currency") or "").upper()
+                    _dc2 = {"€": "EUR", "$": "USD", "£": "GBP"}.get(_dc2, _dc2)
+                    _dp2 = _mdep2.group(3) or "case"
+                    _add_cond(f"refundable deposit {(_dc2 + ' ') if _dc2 else ''}"
+                              f"{_mdep2.group(2)} per {_dp2} — separate from the goods price")
 
             if re.search(r"whole\s+lot\s+only|all\s+\d[\d,]*\s+cases?\s+must\s+be\s+taken"
                          r"|minimum\s+order\s+all\s+\d|entire\s+(?:lot|parcel)\s+only",
@@ -2333,7 +2467,9 @@ def extract_structured_products(file_path: str,
 # carry the SAME stock (one pool, counted once), each comparable on its own
 # incoterm. Mirrors the text-path co-equal pool so both readers behave alike.
 _ALT_DELIVERY_RE = re.compile(
-    r"alternativ\w*\s+(?:(EXW|DAP|DDP|FCA|CIF|FOB|CFR|CPT)\s+)?"
+    # "Alternatively …" and "Also …" both introduce the co-equal leg
+    # (Valehaven A05 "Also DAP Lille at EUR 144/case").
+    r"(?:alternativ\w*|also)\s+(?:(EXW|DAP|DDP|FCA|CIF|FOB|CFR|CPT)\s+)?"
     r"([A-Z][A-Za-z]+)?\s*(?:at|:)?\s*"
     r"(?:EUR|USD|GBP|CHF|€|\$|£)?\s*([\d.,]+)\s*(?:/|\bper\b)\s*case",
     re.IGNORECASE)
@@ -2354,7 +2490,11 @@ def _split_structured_alt_delivery(products: List[Dict[str, Any]]) -> None:
         if not m:
             continue
         # Only a SHARED-stock alternative (not an additional parcel) is co-equal.
-        if not re.search(r"same\s+stock|not\s+additional|share[sd]?\s+stock",
+        # Valehaven A05 says it the circular's way: "One parcel; take under either
+        # term." — same pool, two incoterms.
+        if not re.search(r"same\s+stock|not\s+additional|share[sd]?\s+stock"
+                         r"|same\s+parcel|one\s+parcel|either\s+term"
+                         r"|(?:take|under)\s+(?:from\s+)?either",
                          rt, re.IGNORECASE):
             continue
         incoterm = (m.group(1) or "").upper()
@@ -2377,12 +2517,19 @@ def _split_structured_alt_delivery(products: List[Dict[str, Any]]) -> None:
         # Loose-bottle prices: the first belongs to the base leg, the second to
         # the alternative (A10 "EUR 22 per loose bottle … Alternatively … EUR 23
         # per loose bottle"). Fill each leg's per-unit price when it is missing.
-        _loose = _ALT_LOOSE_RE.findall(rt)
+        # Assign each loose-bottle price to the leg it sits in: a figure BEFORE the
+        # "also/alternatively" clause is the base leg's, one AT/AFTER it is the
+        # alternative's (Valehaven A05 "Also DAP Lille … EUR 24 per loose bottle" →
+        # the 24 is the DAP leg's, not the EXW base's — never back-fill the base
+        # from the alt's loose price).
+        _loose_all = [(mm.start(), mm.group(1)) for mm in _ALT_LOOSE_RE.finditer(rt)]
         try:
-            if _loose and o.get("price_per_unit") is None:
-                o["price_per_unit"] = float(str(_loose[0]).replace(",", "."))
-            if len(_loose) >= 2:
-                alt["price_per_unit"] = float(str(_loose[1]).replace(",", "."))
+            _base_loose = [v for (pos, v) in _loose_all if pos < m.start()]
+            _alt_loose = [v for (pos, v) in _loose_all if pos >= m.start()]
+            if _base_loose and o.get("price_per_unit") is None:
+                o["price_per_unit"] = float(str(_base_loose[0]).replace(",", "."))
+            if _alt_loose:
+                alt["price_per_unit"] = float(str(_alt_loose[0]).replace(",", "."))
         except (TypeError, ValueError):
             pass
         pool = o.get("product_reference") or o.get("supplier_reference") or (o.get("brand") or "stock")
