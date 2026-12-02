@@ -21,6 +21,8 @@ W01 — Alderwick Estuary Pils 330ml 5.0%, 24 loose cans/case. 71 cases, EUR 11.
 
 W02 — Same Alderwick Estuary Pils 330ml 5.0%, but retail wrapped sixes: four six-packs in a case. 33 cases at EUR 2.82 per six-pack, EXW Breda, T2. Customer requires wrapped packs.
 
+W06 — Dovewick Candle 190g, 3 inner boxes of 9 and 4 individual candles. GBP 6.60 each. FCA Hull. No outer case supplied.
+
 W07 — Ternlight Garden Discovery Set, sealed gift set containing three 15ml fragrances. 13 sets available at EUR 23 per set, FCA Ghent. No trade outer case.
 
 W08 — Rookmere Dry Gin 700ml 42%, packing six bottles/case. Balance 310. Desk figure GBP 4.90. Warehouse has not labelled the balance unit; commercial desk has not confirmed the price unit. Collection Antwerp, delivery term undecided.
@@ -113,6 +115,8 @@ def _offers():
         _mk("W02", brand="Same", product_name="Alderwick Estuary Pils", units_per_case=6, quantity_case=33,
             price_per_unit=1.88, price_per_case=11.28, currency="EUR", incoterm="EXW", location="Breda",
             product_reference="W02", quantity_unit="cases"),
+        _mk("W06", brand="Dovewick", product_name="Candle", price_per_unit=6.6, currency="GBP",
+            incoterm="FCA", location="Hull", product_reference="W06"),
         _mk("W07", brand="Ternlight", product_name="Garden Discovery Set", quantity_case=13,
             price_per_unit=23, currency="EUR", incoterm="FCA", location="Ghent", product_reference="W07"),
         _mk("W08", brand="Rookmere", product_name="Dry Gin", units_per_case=6, quantity_case=310,
@@ -160,6 +164,13 @@ def test_w02_wrapped_sixes_true_pack_and_percan_price_and_real_brand():
 def test_w02_wrapped_offer_not_dropped_as_buy_inquiry():
     # "Customer requires wrapped packs" is a packaging stipulation on a SELL offer
     assert "W02" in {o.get("product_reference") for o in _run(_offers())}
+
+
+def test_w06_inner_box_quantity_not_clobbered_by_trailing_count():
+    # "3 inner boxes of 9 and 4 individual candles" = 31, NOT the trailing 4
+    o = _by(_run(_offers()))["W06"]
+    assert o.get("quantity_bottles") == 31
+    assert abs(o.get("price_per_unit") - 6.6) < 0.01
 
 
 def test_w07_gift_sets_counted_as_sets_not_cases():

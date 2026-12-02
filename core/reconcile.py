@@ -240,6 +240,33 @@ def reconcile_source_vs_rows(source_text: str,
                     s["matched"] = rs["matched"] = True
                     break
 
+    # ── Pass 0b: ref match over ALL source lines ─────────────────────────────
+    # A ref-carrying row whose source line the PRICE parser skipped — a
+    # price-on-request / basis-unconfirmed line like "W08 Rookmere … Desk figure
+    # GBP 4.90 … unit not confirmed", which has no parseable price AND no brand the
+    # header-detector recognises, so it entered NEITHER priced NOR noprice — still
+    # joins its own ticket line, or it is wrongly reported as a phantom "stored row
+    # with no source line / over-split" (Samuel 2026-12-02: Rookmere). Guarded by an
+    # identity-token check so the circular's own header ("NQ1201 — …") never claims
+    # a row.
+    if _row_by_ref:
+        for raw in source_text.split("\n"):
+            s_line = re.sub(r"^[>\s]+", "", raw).strip()
+            m = _LEAD_REF_RE.match(s_line) if s_line else None
+            if not m:
+                continue
+            low = s_line.lower()
+            for rs in _row_by_ref.get(_norm_ref(m.group(1)), []):
+                if rs["matched"]:
+                    continue
+                toks = [t for t in re.findall(
+                    r"[a-z0-9]+", ((rs["row"].get("brand") or "") + " "
+                                   + (rs["row"].get("product_name") or "")).lower())
+                    if len(t) > 2]
+                if toks and any(t in low for t in toks):
+                    rs["matched"] = True
+                    break
+
     # ── Pass 1: priced lines match on price (consume each stored row once) ───
     for s in priced:
         if s["matched"]:

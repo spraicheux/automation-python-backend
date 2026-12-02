@@ -1649,7 +1649,14 @@ def honor_retail_unit_price(offers: List[Dict[str, Any]], source_text: str) -> i
         # (Samuel 2026-12-01: Northbridge W21 Cedarhaven showed 7 — bled from the
         # neighbouring W20 — instead of 11; W07 Ternlight's 13 sets were stored as
         # 13 cases). Only fires on an anchored line, so a plain per-case row is safe.
-        _mq = _RETAIL_QTY_RE.search(ln)
+        # Do NOT read a trailing retail count off a line that describes a NESTED
+        # inner-box structure ("3 inner boxes of 9 and 4 individual candles"): the
+        # real quantity is the inner-box computation (3×9+4 = 31 candles), already
+        # set by fix_inner_box_* — grabbing the trailing "4" would clobber it
+        # (Samuel 2026-12-02: W06 Dovewick regressed 31→4). Inner-box lines own
+        # their own quantity, so this override stands down for them.
+        _mq = (None if re.search(r"inner\s*box|\binners?\b", ln, re.IGNORECASE)
+               else _RETAIL_QTY_RE.search(ln))
         if _mq:
             _rn = _int(_mq.group(1))
             if _rn and float(_rn) != (_f(o.get("quantity_bottles")) or 0):
