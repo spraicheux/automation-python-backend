@@ -1032,19 +1032,41 @@ def extract_structured_products(file_path: str,
         # Stock circular LP-207") — the structured sheet has no supplier column
         # and the sender is not trusted as the supplier (Samuel 2026-11-20).
         sheet_supplier = None
+        # Prefer an explicit "Supplier/Vendor/Seller: <name>" line over the
+        # circular TITLE row (Valehaven VH1201: row 1 is the title "VALEHAVEN /
+        # VH1201 / Dispatch", row 2 is "Supplier: Valehaven Merchants BV" — the
+        # real company). Grabbing the first text cell mis-attributed every offer
+        # to "Valehaven / VH1201 / Dispatch" (Samuel 2026-12-03, Best Prices).
         for _pr in range(1, header_row):
             for _pc in range(1, (ws.max_column or 1) + 1):
                 _v = ws.cell(row=_pr, column=_pc).value
                 if isinstance(_v, str) and _v.strip():
-                    _cand = _v.split("|")[0].strip()
-                    if (re.search(r"[A-Za-z]", _cand) and len(_cand) >= 3
-                            and not re.match(r"^\d", _cand)
-                            and not re.match(r"^(stock|price|availability|offer|date|contact)\b",
-                                              _cand, re.IGNORECASE)):
-                        sheet_supplier = _cand
-                        break
+                    _ms = re.match(r"\s*(?:supplier|vendor|seller)\s*[:\-]\s*(.+)",
+                                   _v.strip(), re.IGNORECASE)
+                    if _ms:
+                        _sname = _ms.group(1).split("|")[0].strip()
+                        if len(_sname) >= 3:
+                            sheet_supplier = _sname
+                            break
             if sheet_supplier:
                 break
+        # Fallback: the title row above the header is the company itself ("Larch
+        # Pier Trading BV | Stock circular LP-207") — only when no explicit
+        # Supplier line exists.
+        if not sheet_supplier:
+            for _pr in range(1, header_row):
+                for _pc in range(1, (ws.max_column or 1) + 1):
+                    _v = ws.cell(row=_pr, column=_pc).value
+                    if isinstance(_v, str) and _v.strip():
+                        _cand = _v.split("|")[0].strip()
+                        if (re.search(r"[A-Za-z]", _cand) and len(_cand) >= 3
+                                and not re.match(r"^\d", _cand)
+                                and not re.match(r"^(stock|price|availability|offer|date|contact|supplier|vendor|seller)\b",
+                                                  _cand, re.IGNORECASE)):
+                            sheet_supplier = _cand
+                            break
+                if sheet_supplier:
+                    break
 
         # Offer date from the circular's title row (no per-row date column) — a
         # stock/price list states its date once, above the table (Grey Inlet
@@ -2422,13 +2444,20 @@ def extract_structured_products(file_path: str,
                     if _pf:
                         prod["perfume_format"] = _pf.group(1).upper()
                 if not prod.get("retail_state"):
-                    if re.search(r"\btester\b", _nm):
+                    # "not tester" / "non-tester" ASSERTS retail, it is not a
+                    # tester (Valehaven C01 "Retail boxed product; not tester").
+                    # Strip the negated phrase before the bare \btester\b test —
+                    # otherwise the negation is read as a tester, and since tester
+                    # is checked before retail it beats the row's own "retail"
+                    # tokens (Samuel 2026-12-03, Best Prices retail↔tester merge).
+                    _nm_rs = re.sub(r"\b(?:not|non)[\s-]+(?:a\s+)?testers?\b", " ", _nm)
+                    if re.search(r"\btester\b", _nm_rs):
                         prod["retail_state"] = "tester"
-                    elif re.search(r"\bsample\b", _nm):
+                    elif re.search(r"\bsample\b", _nm_rs):
                         prod["retail_state"] = "sample"
-                    elif re.search(r"\bminiature\b", _nm):
+                    elif re.search(r"\bminiature\b", _nm_rs):
                         prod["retail_state"] = "miniature"
-                    elif re.search(r"\bretail\b", _nm):
+                    elif re.search(r"\bretail\b", _nm_rs):
                         prod["retail_state"] = "retail"
             prod["_structured_source"] = f"{ws.title}:row{r}"
             # Keep the full row text on the row so downstream deterministic passes
