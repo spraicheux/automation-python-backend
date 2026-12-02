@@ -105,6 +105,18 @@ _FIELD_SYNONYMS: Dict[str, str] = {
     "what the warehouse says": "_quantity", "desk figure": "_price_value",
     "handover": "incoterm", "annotations": "notes",
     "place and terms": "incoterm", "commercial notes": "notes",
+    # Valehaven VH1201 (Samuel 2026-12-02) — two MORE prose-header dialects that
+    # must route to the deterministic structured path. Before this, "Desk slips"
+    # matched only Slip+Handover (score 2 < 5) so it fell to the LLM, which bled
+    # per-bottle dollar prices across rows (B01/B10) and dropped prose quantities
+    # (B02/B03/B04); "Late additions" matched but "Item" collided with
+    # "Description" on product_name so every C-row lost its identity.
+    #   Desk slips:     Slip · What is offered · How it comes · Held · Figure · Handover · Desk clarification
+    #   Late additions: Item · Description · Presentation · Available · Quotation · Collection / delivery · Instructions
+    "what is offered": "product_name", "how it comes": "units_per_case",
+    "held": "_quantity", "figure": "_price_value", "desk clarification": "notes",
+    "collection / delivery": "incoterm", "collection delivery": "incoterm",
+    "instructions": "notes",
     # Stock stated in BOTTLES ("Q in btls" = available bottles, not cases).
     "q in btls": "_qty_bottles", "qty in btls": "_qty_bottles",
     "quantity in btls": "_qty_bottles", "q btls": "_qty_bottles",
@@ -138,7 +150,10 @@ _FIELD_SYNONYMS: Dict[str, str] = {
     "vintage": "vintage", "year": "vintage",
     "brand": "brand", "maker": "brand", "marque": "brand",
     "product": "product_name", "product name": "product_name",
-    "description": "product_name", "item": "product_name", "designation": "product_name",
+    # "Item" is AMBIGUOUS (like "Line"): the row's REFERENCE (ticket "C01") when a
+    # real product/description column is also present (Valehaven "Late additions"),
+    # otherwise the product name. Weak alias resolved in _detect_header_row.
+    "description": "product_name", "item": "_item_ref", "designation": "product_name",
     # "Line" is AMBIGUOUS: in the Dutch/EU wholesale template it is the product-
     # description column (EXW · ID · BarCode · Type · Brand · Line · QTY · EUR ·
     # ORDER — Samuel's W23/W39/W46/Cosmetics/LOREAL files), but in other sheets
@@ -274,6 +289,25 @@ def _detect_header_row(ws, scan: int = 12,
                           for c, f in colmap.items()}
                 seen_fields.discard("_line_name")
                 seen_fields.add("product_name")
+        # Resolve the ambiguous "Item" column the same way (Samuel 2026-12-02,
+        # Valehaven "Late additions": Item · Description · …). When a real product
+        # column exists, "Item" is the row's ticket reference; when it is the only
+        # name-ish column it IS the product name; if a reference column already
+        # won, drop it as a duplicate id.
+        if "_item_ref" in seen_fields:
+            if "product_name" in seen_fields and "product_reference" not in seen_fields:
+                colmap = {c: ("product_reference" if f == "_item_ref" else f)
+                          for c, f in colmap.items()}
+                seen_fields.discard("_item_ref")
+                seen_fields.add("product_reference")
+            elif "product_name" not in seen_fields:
+                colmap = {c: ("product_name" if f == "_item_ref" else f)
+                          for c, f in colmap.items()}
+                seen_fields.discard("_item_ref")
+                seen_fields.add("product_name")
+            else:
+                colmap = {c: f for c, f in colmap.items() if f != "_item_ref"}
+                seen_fields.discard("_item_ref")
         score = len(seen_fields)
         has_product = "product_name" in seen_fields or "brand" in seen_fields
         has_price = bool(_PRICE_FIELDS & seen_fields)
@@ -1661,14 +1695,35 @@ def extract_structured_products(file_path: str,
                           row_text, re.IGNORECASE)
                     and not re.search(r"\d[\d,]*\s*(?:cases?|cs)\s*available",
                                       row_text, re.IGNORECASE)):
-                _cap = prod.get("quantity_case")
-                prod["quantity_case"] = None
-                _capn = f"{int(_cap)} cases per load " if _cap else ""
-                _lnote = (f"{_capn}(truckload capacity; available stock not stated)").strip()
+                # The number attached to "per load/truck" is the CAPACITY. Only
+                # treat the parsed stock AS that capacity (and clear it) when there
+                # is no distinct balance — i.e. the stock equals the capacity, or
+                # there is no stock. When the row states a real, different balance
+                # in its own column (Valehaven A11: Balance "240 cases" + note
+                # "2,640 cases per truck"), KEEP the 240 and just record the
+                # capacity (Samuel 2026-11-22 Iron Gate / 2026-12-02 A11).
+                _capm = re.search(
+                    r"([\d][\d,]*)\s*(?:cases?|cs)\s*per\s+(?:full\s+)?(?:load|truck)",
+                    row_text, re.IGNORECASE)
+                _cap_n = int(_capm.group(1).replace(",", "")) if _capm else None
+                _stock = prod.get("quantity_case")
                 _cc0 = prod.get("commercial_conditions") or ""
-                if "per load" not in _cc0.lower():
-                    prod["commercial_conditions"] = (_cc0 + " | " if _cc0 else "") + _lnote
-                prod["needs_manual_review"] = True
+                if _stock is None or _cap_n is None or _stock == _cap_n:
+                    prod["quantity_case"] = None
+                    _capn = f"{_cap_n} cases per load " if _cap_n else (
+                        f"{int(_stock)} cases per load " if _stock else "")
+                    _lnote = (f"{_capn}(truckload capacity; available stock not stated)").strip()
+                    if "per load" not in _cc0.lower():
+                        prod["commercial_conditions"] = (_cc0 + " | " if _cc0 else "") + _lnote
+                    prod["needs_manual_review"] = True
+                else:
+                    # Real balance present and different from the capacity — keep it,
+                    # only note the capacity so the stock figure is not lost.
+                    if ("per load" not in _cc0.lower()
+                            and "per truck" not in _cc0.lower()):
+                        prod["commercial_conditions"] = (
+                            (_cc0 + " | " if _cc0 else "")
+                            + f"{_cap_n} cases per truck (load capacity, not stock)")
             # One quantity lives in ONE field. Stock stated in bottles with a
             # known pack ("1,440 bottles available (= 120 cases)", "24 bottles
             # available") is NOT also written into quantity_case: that derived
