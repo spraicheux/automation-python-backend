@@ -3044,6 +3044,92 @@ def _backfill_eur_prices(offers: list) -> None:
                     pass
 
 
+def _inline_tier2_selfcheck(payload, cond_source_text, job_id, is_request):
+    """Pre-reconcile Tier-2 self-check (missed/phantom + field-accuracy +
+    source-fidelity + review-gate enforcement), stored on the SourceFileDB.
+
+    Runs for every ingest path EXCEPT a pure-text offer. For pure text the
+    authoritative self-check is the single end-of-pipeline refresh inside
+    _reconcile_text_offer (which now always refreshes), AFTER the reconcile passes
+    have rewritten the rows — so this pre-reconcile pass would only be overwritten.
+    Running the heavy source↔row + field + fidelity + enforce work here too made it
+    execute 2–3× per text job and OOM-killed the B1 worker on duplicate-heavy text
+    (P2, Samuel 2026-12). Best-effort — logs and swallows on failure."""
+    try:
+        from core.reconcile import reconcile_source_vs_rows
+        from core.field_check import (check_field_accuracy,
+                                      check_source_fidelity)
+        from core.database import get_session_factory
+        from models.offer_item import OfferItemDB
+        from models.source_file import SourceFileDB
+        import json as _json
+        _rdb = get_session_factory()()
+        try:
+            _orm_rows = _rdb.query(OfferItemDB).filter(
+                OfferItemDB.job_id == job_id).all()
+            _stored = [{
+                "brand": o.brand, "product_name": o.product_name,
+                "currency": o.currency,
+                "price_per_unit": o.price_per_unit,
+                "price_per_case": o.price_per_case,
+                "price_per_unit_eur": o.price_per_unit_eur,
+                "price_per_case_eur": o.price_per_case_eur,
+                "quantity_case": o.quantity_case,
+                "quantity_bottles": o.quantity_bottles,
+                "units_per_case": o.units_per_case,
+                "unit_volume_ml": o.unit_volume_ml,
+                "size_weight_g": o.size_weight_g,
+                "incoterm": o.incoterm,
+                "location": o.location,
+                "commercial_conditions": o.commercial_conditions,
+                # recon89 (Samuel 2026-12-02): pass the ticket reference so
+                # reconcile's ref-match (Pass 0/0b) is live and a
+                # price-on-request / basis-unconfirmed row (Rookmere W08) is not
+                # falsely reported "no source line / over-split".
+                "product_reference": o.product_reference,
+                "supplier_reference": o.supplier_reference,
+            } for o in _orm_rows]
+            _missed, _phantom, _phantom_idx = [], [], []
+            if payload.text_body and not payload.attachments and not is_request:
+                _rec = reconcile_source_vs_rows(payload.text_body, _stored)
+                _missed, _phantom = _rec.get("missed", []), _rec.get("phantom", [])
+                _phantom_idx = _rec.get("phantom_idx", [])
+            _field_issues = check_field_accuracy(_stored)
+            try:
+                _src_fid = check_source_fidelity(
+                    _stored, cond_source_text or "")
+            except Exception as _sfe:
+                _src_fid = []
+                logger.warning(
+                    f"[process_offer] source-fidelity skipped "
+                    f"job {job_id}: {_sfe}")
+            _result = {"missed": _missed, "phantom": _phantom,
+                       "field_issues": _field_issues,
+                       "source_fidelity": _src_fid}
+            _any = _missed or _phantom or _field_issues or _src_fid
+            _enf = _enforce_review_gate(
+                _orm_rows, _stored, cond_source_text or "", job_id,
+                phantom_idx=_phantom_idx)
+            _sf = _rdb.query(SourceFileDB).filter(
+                SourceFileDB.job_id == job_id).first()
+            if _sf is not None:
+                _sf.reconciliation = (_json.dumps(_result)
+                                      if _any else None)
+                _rdb.commit()
+            elif _enf:
+                _rdb.commit()
+            if _any:
+                logger.warning(
+                    f"[process_offer] self-check job {job_id}: "
+                    f"MISSED={_missed} PHANTOM={_phantom} "
+                    f"FIELD_ISSUES={_field_issues} "
+                    f"SOURCE_FIDELITY={_src_fid}")
+        finally:
+            _rdb.close()
+    except Exception as _rce:
+        logger.warning(f"[process_offer] self-check skipped for job {job_id}: {_rce}")
+
+
 def _reconcile_text_offer(offers: list, source_text: str, job_id: str) -> None:
     """Deterministic source-reconciliation passes for a TEXT offer (Samuel
     2026-11-19): repair shifted per-case prices, inner-box packs, loose-piece
@@ -3120,6 +3206,13 @@ def _reconcile_text_offer(offers: list, source_text: str, job_id: str) -> None:
     # two import orders are identical (W03/W06/W08/W17/W21 — Samuel 2026-11-28).
     changed += _rec.fill_document_supplier_and_date(offers, src)
     if not dropped and changed == 0:
+        # No field changes, but still run the authoritative end-of-pipeline
+        # self-check here: the inline pre-reconcile pass is now skipped for pure
+        # text (P2 de-dup), so this is that path's single self-check — and it also
+        # gates any rows the completeness recovery passes added upstream. Idempotent
+        # (recomputes missed/phantom/field/fidelity + review flags from source+rows),
+        # so for an unchanged row-set it yields exactly what the inline pass did.
+        _refresh_selfcheck(job_id, source_text or "")
         return
     # Rewrite this job's rows cleanly: delete all rows for the job, reset the
     # source counters, then re-save the reconciled `offers` through the proven
@@ -4136,96 +4229,21 @@ async def process_offer(payload, job_id: str):
             # source lines were dropped and which stored rows are phantoms, so a
             # human (and the export) sees exactly what went wrong — not just a
             # count (Samuel 2026-11-18).
-            _heartbeat(job_id, "selfcheck")
-            try:
-                from core.reconcile import reconcile_source_vs_rows
-                from core.field_check import (check_field_accuracy,
-                                              check_source_fidelity)
-                from core.database import get_session_factory
-                from models.offer_item import OfferItemDB
-                from models.source_file import SourceFileDB
-                import json as _json
-                _rdb = get_session_factory()()
-                try:
-                    _orm_rows = _rdb.query(OfferItemDB).filter(
-                        OfferItemDB.job_id == job_id).all()
-                    _stored = [{
-                        "brand": o.brand, "product_name": o.product_name,
-                        "currency": o.currency,
-                        "price_per_unit": o.price_per_unit,
-                        "price_per_case": o.price_per_case,
-                        "price_per_unit_eur": o.price_per_unit_eur,
-                        "price_per_case_eur": o.price_per_case_eur,
-                        "quantity_case": o.quantity_case,
-                        "quantity_bottles": o.quantity_bottles,
-                        "units_per_case": o.units_per_case,
-                        "unit_volume_ml": o.unit_volume_ml,
-                        "size_weight_g": o.size_weight_g,
-                        "incoterm": o.incoterm,
-                        "location": o.location,
-                        "commercial_conditions": o.commercial_conditions,
-                        # recon89 (Samuel 2026-12-02): this inline self-check is a
-                        # SECOND reconciliation writer alongside _refresh_selfcheck,
-                        # and it used to omit the ticket reference — so reconcile's
-                        # ref-match (Pass 0 / Pass 0b) was DEAD here and a
-                        # price-on-request / basis-unconfirmed row (Rookmere W08)
-                        # was falsely reported "no source line / over-split" whenever
-                        # this writer ran last. Pass the ref so BOTH writers agree
-                        # and the W08-class phantom can never come back by ordering.
-                        "product_reference": o.product_reference,
-                        "supplier_reference": o.supplier_reference,
-                    } for o in _orm_rows]
-                    # Tier-2 source↔row reconcile only for a pure text offer (needs
-                    # the source lines); the field-accuracy check runs on EVERY
-                    # ingest path — it inspects the stored rows alone.
-                    _missed, _phantom, _phantom_idx = [], [], []
-                    if payload.text_body and not payload.attachments and not _is_request:
-                        _rec = reconcile_source_vs_rows(payload.text_body, _stored)
-                        _missed, _phantom = _rec.get("missed", []), _rec.get("phantom", [])
-                        _phantom_idx = _rec.get("phantom_idx", [])
-                    _field_issues = check_field_accuracy(_stored)
-                    # Source-fidelity: re-derive fields from the SOURCE and flag
-                    # what it cannot confirm (inherited incoterm, grams-as-ml,
-                    # assumed basis, dropped option) — the class the internal
-                    # check is blind to, which is why those rows were green
-                    # (Samuel 2026-11-19).
-                    try:
-                        _src_fid = check_source_fidelity(
-                            _stored, _cond_source_text or "")
-                    except Exception as _sfe:
-                        _src_fid = []
-                        logger.warning(
-                            f"[process_offer] source-fidelity skipped "
-                            f"job {job_id}: {_sfe}")
-                    _result = {"missed": _missed, "phantom": _phantom,
-                               "field_issues": _field_issues,
-                               "source_fidelity": _src_fid}
-                    _any = _missed or _phantom or _field_issues or _src_fid
-                    # Reader-agnostic ENFORCEMENT (Samuel 2026-11-25): the same
-                    # validation keeps every unconfirmable row — from ANY reader,
-                    # structured or LLM-fallback — out of Best Prices / history /
-                    # alerts, not just in the banner.
-                    _enf = _enforce_review_gate(
-                        _orm_rows, _stored, _cond_source_text or "", job_id,
-                        phantom_idx=_phantom_idx)
-                    _sf = _rdb.query(SourceFileDB).filter(
-                        SourceFileDB.job_id == job_id).first()
-                    if _sf is not None:
-                        _sf.reconciliation = (_json.dumps(_result)
-                                              if _any else None)
-                        _rdb.commit()
-                    elif _enf:
-                        _rdb.commit()
-                    if _any:
-                        logger.warning(
-                            f"[process_offer] self-check job {job_id}: "
-                            f"MISSED={_missed} PHANTOM={_phantom} "
-                            f"FIELD_ISSUES={_field_issues} "
-                            f"SOURCE_FIDELITY={_src_fid}")
-                finally:
-                    _rdb.close()
-            except Exception as _rce:
-                logger.warning(f"[process_offer] self-check skipped for job {job_id}: {_rce}")
+            # P2 de-dup: SKIP this inline pre-reconcile Tier-2 self-check for a
+            # pure-text offer. That path's authoritative self-check runs once at the
+            # END of the pipeline (in _reconcile_text_offer, which always refreshes
+            # now) AFTER the reconcile passes rewrite the rows — so this pass would
+            # only be overwritten. Running it here too made the heavy work execute
+            # 2–3× and OOM the B1 worker on duplicate-heavy text. Every other path
+            # (deterministic xlsx, structured attachment, attachment-LLM) keeps it.
+            # A pure-text offer always enters _reconcile_text_offer (its gate
+            # includes _text_only), so the end-of-pipeline refresh is guaranteed;
+            # the completeness except-handler below is the belt-and-braces fallback.
+            _text_only_sc = bool(getattr(payload, 'text_body', None)
+                                 and not getattr(payload, 'attachments', None))
+            if not _text_only_sc:
+                _heartbeat(job_id, "selfcheck")
+                _inline_tier2_selfcheck(payload, _cond_source_text, job_id, _is_request)
 
         else:
             logger.info(f"No Excel products found, using single product extraction for job {job_id}")
@@ -4556,6 +4574,16 @@ async def process_offer(payload, job_id: str):
             _heartbeat(job_id, "finalize")
         except Exception as _cp_exc:
             logger.warning(f"completeness pass failed for {job_id}: {_cp_exc}")
+            # P2 safety net: the inline Tier-2 self-check is skipped for pure text
+            # (its authoritative run lives in _reconcile_text_offer). If the
+            # completeness block threw before reconcile ran, guarantee the self-check
+            # still happens so a pure-text row can never persist un-gated.
+            try:
+                if (getattr(payload, 'text_body', None)
+                        and not getattr(payload, 'attachments', None)):
+                    _refresh_selfcheck(job_id, getattr(payload, 'text_body', '') or "")
+            except Exception as _fb_exc:
+                logger.warning(f"self-check fallback failed for {job_id}: {_fb_exc}")
 
         # Store results
         result_data = {
