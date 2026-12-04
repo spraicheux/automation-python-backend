@@ -35,7 +35,7 @@ import calendar
 import logging
 import re
 import time
-from typing import Dict, Optional, Set
+from typing import Dict, Optional, Set, Tuple
 
 from core.redis_client import redis_manager
 from core.intake_log import list_intakes, update_intake
@@ -63,31 +63,75 @@ _FAILED_RETRY_GRACE_SECONDS = 300
 # process_document_task makes the broker's later redelivery a no-op, so recovering
 # early never double-extracts.
 _STUCK_PROCESSING_SECONDS = 20 * 60
+# When we have CONFIRMED there is no worker alive at all (ping answered by nobody
+# while the broker is reachable), a job stuck "processing" is definitively not
+# running — nothing can be. Recover it after a short grace rather than the long
+# stuck window: this is the P1 fix for the dead-single-worker blind spot that used
+# to need a manual flush + recycle (Samuel 2026-12). The grace is a hair above the
+# supervisor's respawn time so a worker blinking out and straight back in isn't
+# treated as gone.
+_DEAD_WORKER_GRACE_SECONDS = 180
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
-def _active_job_ids(celery_app) -> Optional[Set[str]]:
-    """job_ids currently running on a LIVE worker, or None when that can't be
-    determined (broker hiccup). None ⇒ we must NOT touch 'processing' jobs this
-    round, since we can't prove no worker is on them."""
+def _broker_reachable(celery_app) -> bool:
+    """True if we can talk to the Redis broker at all — the same read
+    /debug/worker uses. Lets us tell 'no worker is alive' (broker up, nobody
+    answers) apart from 'we can't see anything' (broker down)."""
+    try:
+        with celery_app.connection_for_read() as conn:
+            conn.default_channel.client.llen("celery")
+        return True
+    except Exception:
+        return False
+
+
+def _worker_snapshot(celery_app) -> Tuple[Optional[Set[str]], Optional[bool]]:
+    """Probe the worker fleet. Returns (active_ids, any_worker_alive):
+
+      active_ids       — job_ids currently running on a live worker; None when a
+                         worker answered ping but its active-task list could not be
+                         read (treat as 'might be running anything').
+      any_worker_alive — True  : at least one worker answered ping (fleet is up),
+                         False : NOBODY answered ping AND the broker is reachable,
+                                 i.e. there is definitively no worker running
+                                 anything (a dead single worker),
+                         None  : we could not tell (broker unreachable / probe
+                                 failed) — stay hands-off.
+
+    ping is served by the worker's control thread even when every task slot is
+    busy, so ping=None means 'no worker process', not 'worker busy' — which is
+    exactly what lets us safely recover a job off a confirmed-dead worker."""
+    ping = None
+    active = None
     try:
         insp = celery_app.control.inspect(timeout=3)
-        active = insp.active()
+        if insp is not None:
+            ping = insp.ping()
+            active = insp.active()
     except Exception:
-        return None
-    if active is None:
-        return None
-    ids: Set[str] = set()
-    for tasks in active.values():
-        for t in (tasks or []):
-            a = t.get("args")
-            if isinstance(a, (list, tuple)) and a:
-                ids.add(str(a[0]))
-            elif isinstance(a, str):
-                m = _UUID_RE.search(a)
-                if m:
-                    ids.add(m.group(0))
-    return ids
+        ping = None
+        active = None
+
+    if ping:  # at least one worker responded → fleet is up
+        if active is None:
+            return None, True  # alive, but can't read its tasks → be cautious
+        ids: Set[str] = set()
+        for tasks in active.values():
+            for t in (tasks or []):
+                a = t.get("args")
+                if isinstance(a, (list, tuple)) and a:
+                    ids.add(str(a[0]))
+                elif isinstance(a, str):
+                    m = _UUID_RE.search(a)
+                    if m:
+                        ids.add(m.group(0))
+        return ids, True
+
+    # Nobody answered ping. Reachable broker ⇒ confirmed no worker; else unknown.
+    if _broker_reachable(celery_app):
+        return set(), False
+    return None, None
 
 
 def _r():
@@ -159,10 +203,11 @@ def sweep_stuck_jobs() -> Dict[str, int]:
         logger.warning(f"job sweep: cannot import task: {e}")
         return {"scanned": 0, "requeued": 0, "cleaned": 0}
 
-    # Snapshot what live workers are actually running, so we never re-enqueue a
-    # job that is still in flight. None ⇒ unknown (broker hiccup) ⇒ leave
-    # "processing" jobs alone this round.
-    active_ids = _active_job_ids(celery_app)
+    # Snapshot the worker fleet: which job_ids are in flight, and whether ANY
+    # worker is alive at all (vs the broker simply being unreachable). We never
+    # re-enqueue a job a live worker holds; but a job stuck on a confirmed-dead
+    # worker IS now recovered (P1), instead of waiting on a manual recycle.
+    active_ids, any_worker_alive = _worker_snapshot(celery_app)
 
     for entry in list_intakes(limit=300):
         scanned += 1
@@ -204,13 +249,30 @@ def sweep_stuck_jobs() -> Dict[str, int]:
                 continue
             reason = "failed-retry"
         elif status == "processing":
-            # Stuck past the hard limit AND the broker redelivery window, with no
-            # live worker on it ⇒ hard-killed and unrecovered. Re-enqueue.
-            if age < _STUCK_PROCESSING_SECONDS:
-                continue
-            if active_ids is None or job_id in active_ids:
-                continue  # still (or might still be) running — don't double-run
-            reason = "stuck-processing"
+            # Stuck and hard-killed ⇒ re-enqueue. Two safe cases, by worker state:
+            #  • a worker fleet is alive and this job_id is NOT among its active
+            #    tasks → orphaned (broker redelivery pending); recover once past
+            #    the long stuck window.
+            #  • NOBODY is alive while the broker is reachable (P1: the old
+            #    active_ids=None blind spot — a dead single worker the UI still
+            #    shows "processing"). Nothing can be running it, so recover after a
+            #    short grace instead of waiting on a human recycle.
+            # Stay hands-off only when we truly can't tell (broker unreachable) or a
+            # live worker is/ might be on this job. The done-guard + same-job_id
+            # idempotent write make any later redelivery a no-op, so recovery can
+            # never double-extract or duplicate rows.
+            if any_worker_alive is True:
+                if active_ids is None or job_id in active_ids:
+                    continue  # running, or fleet's tasks unreadable — leave it
+                if age < _STUCK_PROCESSING_SECONDS:
+                    continue
+                reason = "stuck-processing"
+            elif any_worker_alive is False:
+                if age < _DEAD_WORKER_GRACE_SECONDS:
+                    continue
+                reason = "stuck-processing-no-worker"
+            else:
+                continue  # broker unreachable / undeterminable — don't touch
         else:
             continue
 

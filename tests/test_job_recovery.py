@@ -184,16 +184,31 @@ class TestSweeper:
         assert out["requeued"] == 0
         assert task.calls == []
 
-    def test_does_not_resurrect_real_extraction_failure(self, fake_redis, monkeypatch):
-        from core.job_recovery import sweep_stuck_jobs
+    def test_retries_real_extraction_failure_bounded(self, fake_redis, monkeypatch):
+        # Behaviour (current, deliberate — see sweep_stuck_jobs "failed-retry"):
+        # a genuine extraction failure is NOT abandoned. It is left alone while it
+        # is still within the retry grace (so Celery's own in-task retry can finish
+        # first), then auto-retried once per sweep past the grace, bounded by the
+        # attempt cap. (This replaces an older, stale assertion that only
+        # enqueue-failures were ever retried — the code auto-retries genuine
+        # failures too, capped, so they are never silently lost.)
+        from core.job_recovery import sweep_stuck_jobs, _FAILED_RETRY_GRACE_SECONDS
+
+        # (a) within the grace → not yet retried
         task = self._patch_task_and_payload(monkeypatch, {"boom": {"x": 1}})
-        _write_entry(fake_redis, "boom", status="failed", updated_at=_old_iso(600),
+        _write_entry(fake_redis, "boom", status="failed",
+                     updated_at=_old_iso(_FAILED_RETRY_GRACE_SECONDS - 60),
                      error="extraction blew up")
-
         out = sweep_stuck_jobs()
+        assert out["requeued"] == 0 and task.calls == []
 
-        assert out["requeued"] == 0  # only enqueue-failures are auto-retried
-        assert task.calls == []
+        # (b) past the grace → retried exactly once this sweep, bounded by the cap
+        _write_entry(fake_redis, "boom", status="failed",
+                     updated_at=_old_iso(_FAILED_RETRY_GRACE_SECONDS + 300),
+                     error="extraction blew up")
+        out = sweep_stuck_jobs()
+        assert out["requeued"] == 1
+        assert task.calls and task.calls[0][0] == "boom"
 
     def test_retries_enqueue_failure(self, fake_redis, monkeypatch):
         from core.job_recovery import sweep_stuck_jobs
