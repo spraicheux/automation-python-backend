@@ -68,12 +68,17 @@ def record_intake(job_id: str, *, channel: Optional[str],
 
 def update_intake(job_id: str, *, status: Optional[str] = None,
                   products: Optional[int] = None, error: Optional[Any] = None,
-                  clear_error: bool = False) -> None:
+                  clear_error: bool = False, note: Optional[str] = None) -> None:
     """Update a live intake row. `error=None` means "leave the error as-is"
     (so a plain status bump doesn't wipe a previously-recorded failure); pass
     clear_error=True to explicitly remove a stale error — e.g. when a parked
     'OpenAI out of credits' job resumes and completes, so the done row doesn't
-    keep showing the old outage message."""
+    keep showing the old outage message.
+
+    `note` stamps a short progress breadcrumb (current phase + peak memory) that
+    the heartbeat refreshes as a job moves through its heavy stages. Because an
+    OOM kill is a SIGKILL with no traceback, the LAST note a job wrote before it
+    vanished is how we localise where it died (P2 diagnosis, Samuel 2026-12)."""
     r = _r()
     if not r:
         return
@@ -88,6 +93,8 @@ def update_intake(job_id: str, *, status: Optional[str] = None,
             entry["error"] = None
         elif error is not None:
             entry["error"] = str(error)[:500]
+        if note is not None:
+            entry["note"] = str(note)[:200]
         entry["updated_at"] = _now()
         r.set(_ENTRY + job_id, json.dumps(entry), ex=_TTL)
     except Exception as e:

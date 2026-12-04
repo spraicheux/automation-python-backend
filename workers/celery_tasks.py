@@ -253,14 +253,23 @@ def worker_code_probe():
         _cur_epoch = int(_ce) if _ce is not None else None
     except Exception:
         pass
+    _rss_mb = 0.0
+    try:
+        import resource as _res
+        import sys as _sys2
+        _rm = _res.getrusage(_res.RUSAGE_SELF).ru_maxrss
+        _rss_mb = round(_rm / (1024 * 1024 if _sys2.platform == "darwin" else 1024), 1)
+    except Exception:
+        pass
     return {
         "host": socket.gethostname(),
-        "build": "recon93",
+        "build": "recon94",
         "my_epoch": _MY_EPOCH,
         "current_epoch": _cur_epoch,
         "is_current": (_MY_EPOCH is not None and _MY_EPOCH == _cur_epoch),
         "currency_invented": probe.get("currency") is not None,
         "probe_currency": probe.get("currency"),
+        "peak_rss_mb": _rss_mb,
     }
 
 

@@ -3227,16 +3227,37 @@ def _sync_basis_from_twin(offers: list, job_id: str) -> None:
     _refresh_selfcheck(job_id, "")
 
 
-def _heartbeat(job_id: str) -> None:
+def _peak_rss_mb() -> float:
+    """Process peak resident memory in MB (ru_maxrss is KB on Linux, bytes on
+    macOS). Best-effort — 0.0 if unavailable."""
+    try:
+        import resource
+        import sys as _sys
+        r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return round(r / (1024 * 1024 if _sys.platform == "darwin" else 1024), 1)
+    except Exception:
+        return 0.0
+
+
+def _heartbeat(job_id: str, phase=None) -> None:
     """Advance the intake row's updated_at while a job is mid-flight, so the UI shows
     live progress instead of a frozen "processing" pill AND the stall watchdog (which
     ages against updated_at) can tell a progressing job from a hard-killed one (Samuel
     2026-12-01: Valehaven sat on a stale "PROCESSING" for ~1h46m after its worker died,
-    then was only recovered by the 100-min broker redelivery). Best-effort — never
-    raises into the pipeline."""
+    then was only recovered by the 100-min broker redelivery).
+
+    When `phase` is given, also stamp that phase name and the current peak RSS onto
+    the intake row. A worker OOM-killed mid-stage dies by SIGKILL with no traceback,
+    so the last phase+memory breadcrumb a job wrote is how we localise where the
+    memory blew (P2 diagnosis for the duplicate-heavy text path). Best-effort —
+    never raises into the pipeline."""
     try:
         from core.intake_log import update_intake
-        update_intake(job_id, status="processing")
+        if phase:
+            update_intake(job_id, status="processing",
+                          note=f"{phase}·peakRSS={_peak_rss_mb()}MB")
+        else:
+            update_intake(job_id, status="processing")
     except Exception:
         pass
 
@@ -4115,6 +4136,7 @@ async def process_offer(payload, job_id: str):
             # source lines were dropped and which stored rows are phantoms, so a
             # human (and the export) sees exactly what went wrong — not just a
             # count (Samuel 2026-11-18).
+            _heartbeat(job_id, "selfcheck")
             try:
                 from core.reconcile import reconcile_source_vs_rows
                 from core.field_check import (check_field_accuracy,
@@ -4519,9 +4541,11 @@ async def process_offer(payload, job_id: str):
                            and not extracted_data.get('_used_structured')
                            and bool(_recov_src))
             if _text_only or _attach_llm:
+                _heartbeat(job_id, "reconcile")
                 _reconcile_text_offer(offers, _recov_src, job_id)
             # Cross-source basis sync runs for EVERY offer (incl. spreadsheets), so
             # a row mirroring a WhatsApp basis-unstated twin is cleared too.
+            _heartbeat(job_id, "basis-sync")
             _sync_basis_from_twin(offers, job_id)
             # EUR columns are populated by _normalize_currency_and_prices BEFORE the
             # reconcile passes run; a pass that then sets or repairs a native price
@@ -4529,6 +4553,7 @@ async def process_offer(payload, job_id: str):
             # null → a GREEN row with no EUR unit price (Samuel 2026-11-30). Backfill
             # any EUR price still null from the native price × the row's fx_rate.
             _backfill_eur_prices(offers)
+            _heartbeat(job_id, "finalize")
         except Exception as _cp_exc:
             logger.warning(f"completeness pass failed for {job_id}: {_cp_exc}")
 
