@@ -52,6 +52,20 @@ async def pdf_diag_upload(file: UploadFile = _FastFile(...)):
     }
 
 
+@router.post("/admin/retry-job", dependencies=[Depends(_require_admin)])
+async def retry_job(job_id: str):
+    """Re-run ONE stuck/failed intake job by id — the dashboard "Re-run" button.
+
+    Delegates to core.job_recovery.recover_job, which reuses the self-healing
+    sweeper's safe path: the SAME job_id (so the idempotent write produces exactly
+    one clean result set — a re-run can never duplicate), refuses a job a worker is
+    actively holding (no double-run) and one that already completed. Returns
+    {ok, job_id, status} on success or {ok:false, error} with a human-readable
+    reason (not found / already done / currently running / payload expired)."""
+    from core.job_recovery import recover_job
+    return recover_job(job_id)
+
+
 @router.post("/admin/reconcile-source-counts", dependencies=[Depends(_require_admin)])
 def reconcile_source_counts(
     category_slug: str = "perfumes",

@@ -35,7 +35,7 @@ import calendar
 import logging
 import re
 import time
-from typing import Dict, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 from core.redis_client import redis_manager
 from core.intake_log import list_intakes, update_intake
@@ -309,3 +309,66 @@ def sweep_stuck_jobs() -> Dict[str, int]:
     if requeued or cleaned:
         logger.info(f"job sweep: scanned={scanned} requeued={requeued} cleaned={cleaned}")
     return {"scanned": scanned, "requeued": requeued, "cleaned": cleaned}
+
+
+def recover_job(job_id: str) -> Dict[str, Any]:
+    """Manually re-run ONE intake job by id — the dashboard "Re-run" button.
+
+    Reuses the sweeper's safe re-enqueue path: the SAME job_id, so the idempotent
+    write in process_document_task clears any prior rows for the job and writes
+    exactly one clean set, and the done-guard makes a later broker redelivery a
+    no-op — a re-run can never create duplicates however many times it happens.
+
+    Unlike the automatic sweep it bypasses the age grace and the attempt cap (a
+    human is explicitly asking), but it KEEPS the live-worker guard: it refuses
+    when a worker is actually holding this job right now, so a click during real
+    processing can never double-run it. It also refuses a job that is already
+    done or whose saved payload has expired."""
+    from core.celery_app import celery_app
+    from core.job_store import load_job_payload
+
+    r = _r()
+    if not r:
+        return {"ok": False, "error": "storage unavailable"}
+
+    entry = None
+    for e in list_intakes(limit=300):
+        if e.get("job_id") == job_id:
+            entry = e
+            break
+    if not entry:
+        return {"ok": False, "error": "job not found in the intake feed"}
+
+    status = entry.get("status")
+    if status == "done":
+        return {"ok": False, "error": "already completed — nothing to re-run"}
+
+    # Live-worker guard. Refuse only when a worker is (or might be) running THIS
+    # job: fleet up and the job is among its active tasks, or fleet up but its
+    # task list is unreadable (can't rule it out). A dead worker (set(), False) or
+    # an undeterminable broker (None) means nothing is running it → safe to replay.
+    active_ids, any_worker_alive = _worker_snapshot(celery_app)
+    if any_worker_alive is True and (active_ids is None or job_id in active_ids):
+        return {"ok": False, "error": "this job is currently running — let it finish"}
+
+    payload = load_job_payload(job_id)
+    if not payload:
+        return {"ok": False, "error": "the original file payload has expired — cannot re-run"}
+
+    # A manual re-run clears the auto-sweep attempt counter so an explicit human
+    # ask is never blocked by the cap. Duplicate-safety does not rely on the cap.
+    try:
+        r.delete(_SWEEP_ATTEMPTS_KEY + job_id)
+    except Exception:
+        pass
+
+    try:
+        from workers.celery_tasks import process_document_task
+        process_document_task.delay(job_id, payload)
+        mark_delivered(job_id)
+        update_intake(job_id, status="queued", clear_error=True)
+        logger.info(f"manual re-run: re-enqueued job {job_id} ({entry.get('source_filename')})")
+        return {"ok": True, "job_id": job_id, "status": "queued"}
+    except Exception as e:
+        logger.warning(f"manual re-run: re-enqueue failed for {job_id}: {e}")
+        return {"ok": False, "error": f"could not re-enqueue: {e}"}

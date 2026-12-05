@@ -1136,19 +1136,19 @@
     const errColor = (st === 'failed') ? '#ef4444' : 'var(--text-dim)';
     const err = i.error ? `<div style="color:${errColor};font-size:12px;margin-top:4px;">${escapeHtml(i.error)}</div>` : '';
 
-    // Live progress line for an in-flight job: which stage it is on, how long it
-    // has been running, and — only once it crosses the window where the
-    // self-healing sweeper re-runs it — a "stalled" flag so a wedged job is
-    // visible instead of looking alive forever. Honest thresholds: a soft amber
-    // hint past 5 min (large files legitimately take a while), a red flag past
-    // 20 min since the last sign of life (= _STUCK_PROCESSING_SECONDS, when
-    // recovery kicks in), so a healthy slow job is never mislabelled.
+    // Live age signals (display-only; the feed refreshes every 5s so these tick).
+    const elapsed = _intakeAgeSec(i.received_at);
+    const sinceUpd = _intakeAgeSec(i.updated_at || i.received_at);
+    // "stalled" only past 20 min since the last sign of life (= the sweeper's
+    // _STUCK_PROCESSING_SECONDS, when auto-recovery kicks in), so a healthy slow
+    // job is never mislabelled; a soft amber hint past 5 min of running.
+    const stalled = st === 'processing' && sinceUpd != null && sinceUpd >= 20 * 60;
+    const longish = st === 'processing' && !stalled && elapsed != null && elapsed >= 5 * 60;
+
+    // Live progress line for an in-flight job: stage + elapsed clock + the honest
+    // stall flag described above.
     let progress = '';
     if (st === 'processing' || st === 'queued') {
-      const elapsed = _intakeAgeSec(i.received_at);
-      const sinceUpd = _intakeAgeSec(i.updated_at || i.received_at);
-      const stalled = st === 'processing' && sinceUpd != null && sinceUpd >= 20 * 60;
-      const longish = st === 'processing' && !stalled && elapsed != null && elapsed >= 5 * 60;
       const bits = [];
       const stage = (st === 'processing') ? _intakeStage(i.note) : 'Queued';
       if (stage) bits.push(escapeHtml(stage));
@@ -1165,6 +1165,16 @@
       }
     }
 
+    // One-click re-run for a job that is stuck or failed. The server re-uses the
+    // same job_id (idempotent, duplicate-proof) and refuses a job a worker is
+    // actively running, so the button is always safe to press. Not offered for a
+    // healthy in-flight job, a completed/duplicate/RFQ row, or a "needs review"
+    // row (re-running deterministic output won't change it).
+    const retryable = (st === 'failed' || st === 'error' || st === 'no_credits' || stalled);
+    const retryBtn = (retryable && i.job_id)
+      ? `<button onclick="retryIntakeJob('${escapeAttr(i.job_id)}', this)" title="Re-run this file safely — reuses the same job, never duplicates" style="align-self:flex-start;background:var(--pill);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:5px 11px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;">↻ Re-run</button>`
+      : '';
+
     return `<div class="alert-card" style="cursor:default;">
       <span style="background:${c};color:#fff;border-radius:6px;padding:3px 9px;font-size:11px;font-weight:700;min-width:92px;text-align:center;letter-spacing:.3px;">${(labels[st] || st.toUpperCase())}</span>
       <div style="flex:1;min-width:0;">
@@ -1172,7 +1182,32 @@
         <div style="color:var(--text-dim);font-size:12px;">${sup}${sup && when ? ' · ' : ''}${when}</div>
         ${progress}${err}
       </div>
+      ${retryBtn}
     </div>`;
+  }
+
+  // Safe one-click re-run (dashboard "Re-run" button). POSTs to the admin
+  // retry-job endpoint, which reuses the same job_id so it can never duplicate.
+  async function retryIntakeJob(jobId, btn) {
+    if (!jobId) return;
+    const original = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = 'Re-running…'; }
+    try {
+      const res = await fetch(`${API_BASE}/api/admin/retry-job?job_id=${encodeURIComponent(jobId)}`,
+        { method: 'POST', headers: { 'X-Admin-Token': currentToken } });
+      const body = await res.json().catch(() => ({}));
+      if (res.ok && body && body.ok) {
+        if (btn) btn.textContent = 'Re-queued ✓';
+        loadIntake();            // the row flips to queued → processing on refresh
+      } else {
+        const msg = (body && (body.error || (body.detail && (body.detail.message || body.detail)))) || res.statusText || 'failed';
+        if (btn) { btn.disabled = false; btn.textContent = original; }
+        alert('Could not re-run: ' + msg);
+      }
+    } catch (e) {
+      if (btn) { btn.disabled = false; btn.textContent = original; }
+      alert('Could not re-run: ' + String(e.message || e));
+    }
   }
 
   // ─── Alerts ────────────────────────────────────────────────────────────────
