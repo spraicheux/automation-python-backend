@@ -1084,6 +1084,34 @@
     } catch (e) { /* leave as-is */ }
   }
 
+  // Elapsed-time + stage helpers for the live intake feed. Display-only: the
+  // feed already auto-refreshes every 5s, so the elapsed clock ticks on its own.
+  function _intakeAgeSec(iso) {
+    if (!iso) return null;
+    const t = Date.parse(iso);            // server stamps are UTC ("…Z")
+    if (isNaN(t)) return null;
+    return Math.max(0, (Date.now() - t) / 1000);
+  }
+  function _fmtDur(sec) {
+    if (sec == null) return '';
+    sec = Math.round(sec);
+    if (sec < 60) return sec + 's';
+    const m = Math.floor(sec / 60), s = sec % 60;
+    if (m < 60) return m + 'm' + (s ? ' ' + s + 's' : '');
+    return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+  }
+  // Friendly label for the current heavy stage, parsed from the heartbeat note
+  // ("<phase>·peakRSS=…MB"). null during the early extraction phase (no
+  // breadcrumb yet), so the row just shows the elapsed clock.
+  function _intakeStage(note) {
+    if (!note) return null;
+    const phase = (String(note).match(/^[a-z-]+/i) || [''])[0];
+    const map = { selfcheck: 'Checking source vs. extracted rows',
+                  reconcile: 'Reconciling rows', 'basis-sync': 'Normalising units',
+                  finalize: 'Finalising' };
+    return map[phase] || null;
+  }
+
   function intakeRowHtml(i) {
     const colors = { queued: '#f59e0b', processing: '#3b82f6', done: '#16a34a',
                      failed: '#ef4444', duplicate: '#8b5cf6', skipped: '#64748b',
@@ -1107,12 +1135,42 @@
               : (i.sender_name ? `from: ${escapeHtml(i.sender_name)}` : '');
     const errColor = (st === 'failed') ? '#ef4444' : 'var(--text-dim)';
     const err = i.error ? `<div style="color:${errColor};font-size:12px;margin-top:4px;">${escapeHtml(i.error)}</div>` : '';
+
+    // Live progress line for an in-flight job: which stage it is on, how long it
+    // has been running, and — only once it crosses the window where the
+    // self-healing sweeper re-runs it — a "stalled" flag so a wedged job is
+    // visible instead of looking alive forever. Honest thresholds: a soft amber
+    // hint past 5 min (large files legitimately take a while), a red flag past
+    // 20 min since the last sign of life (= _STUCK_PROCESSING_SECONDS, when
+    // recovery kicks in), so a healthy slow job is never mislabelled.
+    let progress = '';
+    if (st === 'processing' || st === 'queued') {
+      const elapsed = _intakeAgeSec(i.received_at);
+      const sinceUpd = _intakeAgeSec(i.updated_at || i.received_at);
+      const stalled = st === 'processing' && sinceUpd != null && sinceUpd >= 20 * 60;
+      const longish = st === 'processing' && !stalled && elapsed != null && elapsed >= 5 * 60;
+      const bits = [];
+      const stage = (st === 'processing') ? _intakeStage(i.note) : 'Queued';
+      if (stage) bits.push(escapeHtml(stage));
+      if (elapsed != null) bits.push('running ' + _fmtDur(elapsed));
+      let flag = '';
+      if (stalled) {
+        flag = `<span style="background:rgba(239,68,68,0.12);color:#ef4444;border:1px dashed rgba(239,68,68,0.5);border-radius:8px;padding:1px 7px;font-size:11px;font-weight:600;">⚠ looks stalled — auto-recovery will re-run it</span>`;
+      } else if (longish) {
+        flag = `<span style="background:rgba(245,158,11,0.12);color:#d97706;border-radius:8px;padding:1px 7px;font-size:11px;font-weight:600;">taking longer than usual</span>`;
+      }
+      const line = bits.join(' · ');
+      if (line || flag) {
+        progress = `<div style="color:var(--text-dim);font-size:12px;margin-top:4px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">${line ? `<span>${line}</span>` : ''}${flag}</div>`;
+      }
+    }
+
     return `<div class="alert-card" style="cursor:default;">
       <span style="background:${c};color:#fff;border-radius:6px;padding:3px 9px;font-size:11px;font-weight:700;min-width:92px;text-align:center;letter-spacing:.3px;">${(labels[st] || st.toUpperCase())}</span>
       <div style="flex:1;min-width:0;">
         <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(i.source_filename || '(no file)')} <span style="color:var(--text-dim);font-weight:400;">· ${chan}${prod}</span></div>
         <div style="color:var(--text-dim);font-size:12px;">${sup}${sup && when ? ' · ' : ''}${when}</div>
-        ${err}
+        ${progress}${err}
       </div>
     </div>`;
   }
