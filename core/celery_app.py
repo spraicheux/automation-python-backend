@@ -57,10 +57,15 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     task_acks_late=True,
     worker_max_tasks_per_child=10,
-    # Process multiple files at once (any file type). Env-tunable and reversible
-    # without a code change; 2 is safe on the B1 box (extraction is I/O-bound,
-    # waiting on OpenAI). Set CELERY_WORKER_CONCURRENCY=1 to revert to serial.
-    worker_concurrency=int(os.getenv("CELERY_WORKER_CONCURRENCY", "2")),
+    # Serial by default. On the single B1 worker, two heavy jobs resident at
+    # once (a duplicate-rich self-check + reconcile pass is memory-hungry) hard-
+    # killed the process and left a job frozen on "processing" for ~1h46m
+    # (Samuel Valehaven stall, 2026-12-04). One job at a time keeps peak RSS well
+    # under the B1 ceiling; throughput is fine at Samuel's volume (seconds for
+    # Excel, a couple of minutes for text). Env-tunable and reversible without a
+    # code change: set CELERY_WORKER_CONCURRENCY=2+ on a bigger worker tier to
+    # parallelise again.
+    worker_concurrency=int(os.getenv("CELERY_WORKER_CONCURRENCY", "1")),
 )
 
 # Local / isolated-run escape hatch: when CELERY_TASK_ALWAYS_EAGER=1, tasks run

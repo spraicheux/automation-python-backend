@@ -261,15 +261,25 @@ def worker_code_probe():
         _rss_mb = round(_rm / (1024 * 1024 if _sys2.platform == "darwin" else 1024), 1)
     except Exception:
         pass
+    # Effective worker pool size as the LIVE worker resolved it (env var or the
+    # code default). Lets a deploy that pins serial processing be verified
+    # without a re-ingest, and reveals an Azure CELERY_WORKER_CONCURRENCY app
+    # setting that would override the code default.
+    _pool_concurrency = None
+    try:
+        _pool_concurrency = celery_app.conf.worker_concurrency
+    except Exception:
+        pass
     return {
         "host": socket.gethostname(),
-        "build": "recon95",
+        "build": "recon96",
         "my_epoch": _MY_EPOCH,
         "current_epoch": _cur_epoch,
         "is_current": (_MY_EPOCH is not None and _MY_EPOCH == _cur_epoch),
         "currency_invented": probe.get("currency") is not None,
         "probe_currency": probe.get("currency"),
         "peak_rss_mb": _rss_mb,
+        "worker_concurrency": _pool_concurrency,
     }
 
 
