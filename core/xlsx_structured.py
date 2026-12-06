@@ -2036,7 +2036,18 @@ def extract_structured_products(file_path: str,
                          r"|out\s+of\s+stock|discontinued"
                          r"|all\s+\d[\d,]*\s+(?:cases?|units?|bottles?)\s+sold"
                          r"|\b0\s+available\b|\bzero\s+available\b|nothing\s+available"
-                         r"|no\s+stock\s+offered|reserved\s+for\s+another"
+                         r"|no\s+stock\s+offered|no\s+stock\s+available"
+                         r"|reserved\s+for\s+another"
+                         # Valehaven B07 "All 9 cases reserved in full for another
+                         # buyer. No stock available for new orders." — the earlier
+                         # regex missed "reserved IN FULL …" (words between
+                         # "reserved" and "for") and "no stock AVAILABLE" (vs
+                         # "offered"). Mirror the text-path detector
+                         # (offer_reconcile._NO_STOCK_RE) so the deterministic Excel
+                         # path flags+excludes a reserved parcel the same way
+                         # (Samuel 2026-12-06).
+                         r"|reserved\s+in\s+full|fully\s+reserved"
+                         r"|reserved\b[^.]*\bno\s+stock"
                          r"|entire\s+parcel\s+reserved", row_text, re.IGNORECASE):
                 for _qk in ("quantity_case", "quantity_bottles",
                             "quantity_pallets", "quantity_ftl"):
