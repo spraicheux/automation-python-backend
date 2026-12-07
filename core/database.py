@@ -168,6 +168,28 @@ def init_db():
                 "CREATE INDEX IF NOT EXISTS ix_offer_items_superseded_by_uid "
                 "ON offer_items (superseded_by_uid)"
             ))
+            # Post-import speed fix. Both are add-only and idempotent (restart-safe).
+            # (1) Supplier canonicalisation (_canonical_supplier_name) runs once per
+            #     offer row and matched lower(trim(supplier_name)) with no index, so
+            #     every row triggered a full-table scan — O(rows × batch) per import,
+            #     the worst scaler as the table grows. A functional index turns each
+            #     lookup into an index probe. The expression mirrors the query
+            #     (func.lower(func.trim(OfferItemDB.supplier_name))) exactly so the
+            #     planner can use it.
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_offer_items_supplier_lower_trim "
+                "ON offer_items (lower(trim(supplier_name)))"
+            ))
+            # (2) The cross-source basis-twin lookup (_sync_basis_from_twin) scans
+            #     for review rows that have no stated price, once per import. A
+            #     partial index over just those rows keeps that scan tiny regardless
+            #     of table size.
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_offer_items_basis_twin "
+                "ON offer_items (job_id) "
+                "WHERE needs_manual_review = true "
+                "AND price_per_case IS NULL AND price_per_unit IS NULL"
+            ))
         logger.info("✓ Column additions verified")
     except Exception as e:
         logger.error(f"✗ Failed to initialise database: {e}")

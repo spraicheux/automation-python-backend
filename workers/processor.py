@@ -4662,7 +4662,11 @@ async def process_offer(payload, job_id: str):
             # jobs in the same product group can't skew the event chain (no-op at
             # concurrency 1).
             with recompute_lock(), SessionLocal() as _ev_db:
-                _new = record_price_events(_ev_db)
+                # Scope the walk to this job's peer groups: untouched groups are
+                # unchanged since their last walk, so re-walking them only
+                # re-attempts already-recorded events (one failed INSERT +
+                # rollback each). Same new events, far fewer DB round-trips.
+                _new = record_price_events(_ev_db, scope_job_id=job_id)
                 logger.info(f"R-12 events: {len(_new)} new event(s) persisted after job {job_id}")
         except Exception as _ev_err:
             logger.warning(f"R-12 event retention failed for job {job_id}: {_ev_err}")

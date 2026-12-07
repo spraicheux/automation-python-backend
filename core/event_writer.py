@@ -41,12 +41,27 @@ def _parse_valid_until(v):
             return None
 
 
-def record_price_events(db: Session, lookback_days: int = 365) -> list:
-    """Scan the full offer_items table and insert any new trading events.
+def record_price_events(db: Session, lookback_days: int = 365,
+                        scope_job_id: str | None = None) -> list:
+    """Scan the offer_items table and insert any new trading events.
 
     Dedup is enforced by the unique index on (peer_group_id, current_uid,
     previous_uid), so re-running after another batch is safe and additive:
     events already written stay as-is, new ones get fresh ids.
+
+    Performance (post-import speed fix): when ``scope_job_id`` is given, only the
+    peer groups that contain at least one row from that job are walked. This
+    function runs after EVERY ingest, so every other peer group is unchanged
+    since its own last walk — re-walking it would only re-attempt events that
+    already exist, and the unique index would reject each one as a duplicate
+    (an INSERT → IntegrityError → ROLLBACK round-trip to Postgres, per event,
+    for the whole history). On a large table that failed-insert storm is the
+    bulk of the per-import time, and it grows with the database. Skipping
+    untouched groups removes it while producing EXACTLY the same new events: a
+    single job can only create an event in a group it put a row into, and a
+    touched group is walked in full (best_prior re-derived from None over all
+    its rows in ingest order), so its whole chain still self-heals. Pass
+    ``scope_job_id=None`` for a full rebuild (admin / one-off backfill).
 
     Returns the list of newly-written PriceEventDB rows (ids + metadata).
     """
@@ -92,9 +107,23 @@ def record_price_events(db: Session, lookback_days: int = 365) -> list:
              ))
         by_key[k].append(r)
 
+    # Post-import speed fix: restrict the walk to peer groups the scoped job
+    # touched. Untouched groups are unchanged since their last walk, so they
+    # would only re-attempt already-recorded (and therefore de-duplicated)
+    # events. scope_keys is derived from the SAME grouped rows, so grouping and
+    # the cross-category EAN guard stay byte-identical to the full scan.
+    scope_keys = None
+    if scope_job_id is not None:
+        scope_keys = {
+            k for k, rows in by_key.items()
+            if any(getattr(r, "job_id", None) == scope_job_id for r in rows)
+        }
+
     written = []
 
     for k, rows in by_key.items():
+        if scope_keys is not None and k not in scope_keys:
+            continue
         if len(rows) < 2:
             continue
         if any(ean_key(r.ean_code) in _cross_cat_eans for r in rows):
