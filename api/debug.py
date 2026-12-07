@@ -643,6 +643,28 @@ async def debug_status():
         out["db"]["reachable"] = False
         out["db"]["error"] = str(e)[:200]
 
+    # Confirm the recon100 post-import speed-fix indexes actually built.
+    # init_db() swallows its own errors, so a clean boot does NOT by itself
+    # prove the CREATE INDEX statements ran — this read-only pg_indexes probe
+    # does. Best-effort: never breaks the status call.
+    try:
+        from core.database import get_engine
+        from sqlalchemy import text
+        eng = get_engine()
+        with eng.connect() as c:
+            names = sorted(r[0] for r in c.execute(text(
+                "SELECT indexname FROM pg_indexes WHERE tablename = 'offer_items'"
+            )).fetchall())
+        out["db"]["offer_items_indexes"] = names
+        out["db"]["speed_fix_indexes_present"] = {
+            n: (n in names) for n in (
+                "ix_offer_items_supplier_lower_trim",
+                "ix_offer_items_basis_twin",
+            )
+        }
+    except Exception as e:
+        out["db"]["index_check_error"] = str(e)[:200]
+
     # Excel env vars (presence only, not values)
     for key in ("MS_CLIENT_ID", "MS_AUTHORITY", "EXCEL_WORKBOOK_PATH",
                 "EXCEL_WORKSHEET", "MSAL_CACHE_KEY", "OPENAI_API_KEY", "REDIS_URL", "DATABASE_URL"):
