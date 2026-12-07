@@ -3174,6 +3174,8 @@ def _reconcile_text_offer(offers: list, source_text: str, job_id: str) -> None:
     changed += _rec.honor_retail_unit_price(offers, src)         # per set/candle/piece, not a case
     changed += _rec.flag_unconfirmed_basis_unit(offers, src)     # explicit "basis/unit unconfirmed"
     changed += _rec.flag_no_available_stock(offers, src)         # reserved / sold out → excluded
+    changed += _rec.flag_partial_availability(offers, src)       # part of the lot free → review (Samuel 2026-12-07)
+    changed += _rec.flag_availability_subject_to_confirmation(offers, src)  # availability TBC → review
     changed += _rec.flag_expired_offer(offers, src)              # row expired in the past → excluded
     changed += _rec.flag_lot_total_conflict(offers, src)         # declared total ≠ breakdown
     changed += _rec.flag_unlabeled_quantity_balance(offers, src) # balance with no unit label → review
@@ -4562,9 +4564,13 @@ async def process_offer(payload, job_id: str):
                 _heartbeat(job_id, "reconcile")
                 _reconcile_text_offer(offers, _recov_src, job_id)
             # Cross-source basis sync runs for EVERY offer (incl. spreadsheets), so
-            # a row mirroring a WhatsApp basis-unstated twin is cleared too.
+            # a row mirroring a WhatsApp basis-unstated twin is cleared too. It reads
+            # OTHER jobs' rows then rewrites this one, so under parallel workers it is
+            # serialised by the recompute lock (no-op at concurrency 1).
             _heartbeat(job_id, "basis-sync")
-            _sync_basis_from_twin(offers, job_id)
+            from core.recompute_lock import recompute_lock
+            with recompute_lock():
+                _sync_basis_from_twin(offers, job_id)
             # EUR columns are populated by _normalize_currency_and_prices BEFORE the
             # reconcile passes run; a pass that then sets or repairs a native price
             # (wrapped per-can W02, per-piece honor_retail W06) leaves its EUR twin
@@ -4651,7 +4657,11 @@ async def process_offer(payload, job_id: str):
         try:
             from core.database import SessionLocal
             from core.event_writer import record_price_events
-            with SessionLocal() as _ev_db:
+            from core.recompute_lock import recompute_lock
+            # Whole-table read-then-write; serialised under parallel workers so two
+            # jobs in the same product group can't skew the event chain (no-op at
+            # concurrency 1).
+            with recompute_lock(), SessionLocal() as _ev_db:
                 _new = record_price_events(_ev_db)
                 logger.info(f"R-12 events: {len(_new)} new event(s) persisted after job {job_id}")
         except Exception as _ev_err:

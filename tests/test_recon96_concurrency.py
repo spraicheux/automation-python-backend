@@ -49,7 +49,10 @@ def test_probe_reports_effective_concurrency(monkeypatch):
     import workers.celery_tasks as ct
     importlib.reload(ct)
     out = ct.worker_code_probe()
-    assert out["build"] == "recon96"
+    # The probe must carry a build marker and surface the live pool size. Assert
+    # the marker shape, not a frozen literal, so the test doesn't go stale every
+    # deploy (it previously pinned "recon96" and broke at recon98/recon99).
+    assert isinstance(out["build"], str) and out["build"].startswith("recon")
     assert "worker_concurrency" in out
     assert out["worker_concurrency"] == 1
 

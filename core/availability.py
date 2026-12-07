@@ -1,0 +1,145 @@
+"""Shared availability vocabulary + 3-state classifier (Samuel 2026-12-07).
+
+A single source of truth for "is this line sellable?" so EVERY reader — the
+deterministic Excel path (core/xlsx_structured.py) and the text / LLM-fallback
+path (core/offer_reconcile.py) — flags the same wording the same way (the
+Excel-parity rule). Samuel asked that availability detection work across the
+full range of real-world phrasings ("fully allocated", "already committed",
+"on hold", "no free stock", …) AND that the system distinguish three states:
+
+  • UNAVAILABLE              — no sellable stock for a new order. Reserved in
+                               full / sold out / fully allocated / already
+                               committed / on hold / no free stock. The row is
+                               excluded from active comparisons, its quantity
+                               cleared, its price retained for reference.
+  • PARTIAL                  — only PART of the lot is free ("partially
+                               reserved", "40 of 95 cases sold", "balance of 12
+                               available"). Kept visible, flagged for review;
+                               the available figure (when stated) is surfaced in
+                               the note. We never invent the free quantity.
+  • SUBJECT_TO_CONFIRMATION  — availability is genuinely not yet firm for THIS
+                               line ("availability subject to confirmation",
+                               "stock TBC", "please confirm availability").
+                               Kept with its price/quantity, flagged, excluded
+                               from active comparison until confirmed.
+
+Deliberately NOT treated as subject-to-confirmation: the standing boilerplate
+"subject to unsold", "subject to prior sale", "subject to availability". Those
+are the normal "offer stands while stock lasts" caveat present on almost every
+circular (e.g. Northbridge NQ1201's header "Subject to unsold"); flagging every
+row for them would bury the real signals. Only wording that ties *confirmation*
+to the stock/availability of the line fires SUBJECT_TO_CONFIRMATION.
+
+Precedence when a line matches more than one family: UNAVAILABLE > PARTIAL >
+SUBJECT_TO_CONFIRMATION (a sold-out line that also says "confirm availability"
+is simply unavailable).
+"""
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+UNAVAILABLE = "unavailable"
+PARTIAL = "partial"
+SUBJECT_TO_CONFIRMATION = "subject_to_confirmation"
+
+# Units that can carry a "N <unit> sold / available" count.
+_UNIT = r"(?:cases?|cs|bottles?|btls?|units?|pcs|pieces?|bars?|sets?|cartons?)"
+
+# ── UNAVAILABLE — no sellable stock. Superset of the two historical detectors
+# (offer_reconcile._NO_STOCK_RE + the xlsx inline regex) UNION the new synonyms
+# Samuel asked for, so neither path can regress and both gain full coverage. ──
+UNAVAILABLE_RE = re.compile(
+    # reserved
+    r"reserved\s+in\s+full|fully\s+reserved|reserved\b[^.]*\bno\s+stock"
+    r"|reserved\s+for\s+another|entire\s+parcel\s+reserved"
+    # allocated / committed / promised (Samuel 2026-12-07: "fully allocated",
+    # "already committed")
+    r"|fully\s+allocated|allocated\s+in\s+full|already\s+allocated"
+    r"|allocated\s+to\s+(?:another|a\s+customer|a\s+buyer)"
+    r"|fully\s+committed|already\s+committed|committed\s+in\s+full"
+    r"|committed\s+to\s+(?:another|a\s+customer|a\s+buyer)"
+    r"|earmarked|spoken\s+for|pre[-\s]?sold"
+    # on hold / held
+    r"|\bon\s+hold\b|held\s+for\s+(?:another|a\s+customer|a\s+buyer)|being\s+held"
+    # no stock / no free stock
+    r"|no\s+stock\s+(?:available|left|remaining|offered)(?:\s+for\s+new\s+orders)?"
+    r"|no\s+free\s+stock|none\s+(?:are\s+)?free|not\s+for\s+sale"
+    r"|unavailable\s+for\s+(?:sale|new\s+orders)|not\s+available\s+for\s+new\s+orders"
+    r"|nothing\s+(?:left|available)\s+to\s+(?:offer|sell)|\bnothing\s+available\b"
+    r"|\b0\s+available\b|\bzero\s+available\b"
+    # sold out
+    r"|sold\s*out|all\s+sold\b|all\s+\d[\d,]*\s+" + _UNIT + r"\s+sold"
+    r"|out\s+of\s+stock|no\s+longer\s+available|discontinued"
+    # closed parcel / accounts-only placeholder
+    r"|closed\s+parcel|parcel\s+closed|closed\b[^.]*\bno\s+balance|\bno\s+balance\b"
+    r"|retained\s+for\s+accounts|for\s+accounts\s+only",
+    re.IGNORECASE,
+)
+
+# ── PARTIAL — some stock free, not all. Needs an EXPLICIT partial signal; a
+# plain "71 cases" available quantity is NOT partial. ───────────────────────
+PARTIAL_RE = re.compile(
+    r"partial(?:ly)?\s+(?:reserved|allocated|committed|available|sold)"
+    r"|part\s+(?:reserved|sold|allocated)"
+    r"|\d[\d,]*\s+of\s+\d[\d,]*\s+" + _UNIT +
+    r"\s+(?:reserved|sold|allocated|committed|available|free|remaining)"
+    r"|balance\s+(?:of\s+)?\d[\d,]*\s+" + _UNIT + r"\s+(?:available|free|remaining)"
+    r"|limited\s+(?:availability|stock)",
+    re.IGNORECASE,
+)
+
+# ── SUBJECT TO CONFIRMATION — availability genuinely not yet firm. Tied to the
+# stock/availability of the line; excludes the "subject to unsold / prior sale /
+# availability" boilerplate on purpose. ────────────────────────────────────
+SUBJECT_TO_CONFIRMATION_RE = re.compile(
+    r"availability\s+(?:is\s+)?subject\s+to\s+confirmation"
+    r"|stock\s+(?:is\s+)?subject\s+to\s+confirmation"
+    r"|availability\s+(?:to\s+be\s+confirmed|tbc|t\.b\.c\.?|unconfirmed"
+    r"|not\s+yet\s+confirmed|pending(?:\s+confirmation)?)"
+    r"|stock\s+(?:to\s+be\s+confirmed|tbc|unconfirmed|not\s+yet\s+confirmed"
+    r"|pending\s+confirmation)"
+    r"|pending\s+stock\s+confirmation"
+    r"|(?:please\s+)?(?:re[-\s]?)?confirm\s+(?:stock\s+)?availability"
+    r"|availability\s+on\s+request",
+    re.IGNORECASE,
+)
+
+# Explicit free/available figure ("12 cases still available", "balance of 7
+# bottles free") — surfaced in the PARTIAL note. We never guess it.
+_AVAIL_QTY_RE = re.compile(
+    r"(?:balance\s+of\s+)?(\d[\d,]*)\s+" + _UNIT +
+    r"\s+(?:are\s+|still\s+|now\s+|only\s+|currently\s+)*"
+    r"(?:available|free|remaining|unsold)",
+    re.IGNORECASE,
+)
+
+
+def classify_availability(text: Optional[str]) -> Optional[str]:
+    """Return UNAVAILABLE / PARTIAL / SUBJECT_TO_CONFIRMATION / None for a single
+    source line (or small window of text). Precedence: unavailable > partial >
+    subject-to-confirmation."""
+    if not text:
+        return None
+    if UNAVAILABLE_RE.search(text):
+        return UNAVAILABLE
+    if PARTIAL_RE.search(text):
+        return PARTIAL
+    if SUBJECT_TO_CONFIRMATION_RE.search(text):
+        return SUBJECT_TO_CONFIRMATION
+    return None
+
+
+def available_quantity_from_text(text: Optional[str]) -> Optional[int]:
+    """The explicitly-stated free/available count on a partial line, else None.
+    Used only to enrich the review note — never to overwrite a structured
+    quantity (we don't guess which unit it belongs to)."""
+    if not text:
+        return None
+    m = _AVAIL_QTY_RE.search(text)
+    if not m:
+        return None
+    try:
+        return int(m.group(1).replace(",", ""))
+    except (TypeError, ValueError):
+        return None

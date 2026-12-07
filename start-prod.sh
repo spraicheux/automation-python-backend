@@ -13,10 +13,22 @@
 set -u
 
 # ── Supervised Celery worker (background) ───────────────────────────────────
+# Pool + concurrency are env-driven so a server upgrade (Samuel 2026-12-07: B3,
+# 4 parallel imports) is an Azure app-setting flip, not a code change. Defaults
+# preserve today's single-stream behaviour exactly (solo pool, concurrency 1).
+# For parallelism set CELERY_POOL=prefork and CELERY_WORKER_CONCURRENCY=4 — the
+# recompute lock (core/recompute_lock.py) activates at concurrency > 1, and
+# prefork keeps the per-process globals (usage metering, Excel singleton)
+# isolated. Do NOT use a threads/gevent pool: those share the process and would
+# break per-job usage metering.
+CELERY_POOL="${CELERY_POOL:-solo}"
+CELERY_WORKER_CONCURRENCY="${CELERY_WORKER_CONCURRENCY:-1}"
+export CELERY_WORKER_CONCURRENCY
 (
   while true; do
-    echo "[start-prod] starting celery worker..."
-    celery -A core.celery_app.celery_app worker --loglevel=info --pool=solo --concurrency=1 || true
+    echo "[start-prod] starting celery worker (pool=$CELERY_POOL concurrency=$CELERY_WORKER_CONCURRENCY)..."
+    celery -A core.celery_app.celery_app worker --loglevel=info \
+      --pool="$CELERY_POOL" --concurrency="$CELERY_WORKER_CONCURRENCY" || true
     echo "[start-prod] celery worker exited (code $?); restarting in 3s"
     sleep 3
   done

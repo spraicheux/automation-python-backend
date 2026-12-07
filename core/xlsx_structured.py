@@ -29,6 +29,8 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from core import availability as _avail
+
 logger = logging.getLogger(__name__)
 
 
@@ -2032,23 +2034,12 @@ def extract_structured_products(file_path: str,
             #     cases SOLD … 0 available … no stock offered"; B05 Raven "parcel
             #     RESERVED … zero available for new orders").
             _hist_cleared = False
-            if re.search(r"\bsold\s*out\b|closed\s+parcel|no\s+longer\s+available"
-                         r"|out\s+of\s+stock|discontinued"
-                         r"|all\s+\d[\d,]*\s+(?:cases?|units?|bottles?)\s+sold"
-                         r"|\b0\s+available\b|\bzero\s+available\b|nothing\s+available"
-                         r"|no\s+stock\s+offered|no\s+stock\s+available"
-                         r"|reserved\s+for\s+another"
-                         # Valehaven B07 "All 9 cases reserved in full for another
-                         # buyer. No stock available for new orders." — the earlier
-                         # regex missed "reserved IN FULL …" (words between
-                         # "reserved" and "for") and "no stock AVAILABLE" (vs
-                         # "offered"). Mirror the text-path detector
-                         # (offer_reconcile._NO_STOCK_RE) so the deterministic Excel
-                         # path flags+excludes a reserved parcel the same way
-                         # (Samuel 2026-12-06).
-                         r"|reserved\s+in\s+full|fully\s+reserved"
-                         r"|reserved\b[^.]*\bno\s+stock"
-                         r"|entire\s+parcel\s+reserved", row_text, re.IGNORECASE):
+            # UNAVAILABLE / PARTIAL / SUBJECT-TO-CONFIRMATION all share one
+            # vocabulary with the text path (core.availability) so the two readers
+            # flag the identical wording — Valehaven B07 "reserved in full … no
+            # stock available", "fully allocated", "already committed", "on hold",
+            # "no free stock", … (Samuel 2026-12-06 / 2026-12-07).
+            if _avail.UNAVAILABLE_RE.search(row_text):
                 for _qk in ("quantity_case", "quantity_bottles",
                             "quantity_pallets", "quantity_ftl"):
                     prod.pop(_qk, None)
@@ -2073,6 +2064,23 @@ def extract_structured_products(file_path: str,
                       ("sold out — former/historical quote retained for reference, "
                        "not a live offer; excluded from active comparison" if _hist_cleared
                        else "sold out — not available; retained for reference"))
+            elif _avail.PARTIAL_RE.search(row_text):
+                # Samuel 2026-12-07 — only PART of the lot is free. Keep the row
+                # and its price visible, flag it for review (excluded from Best
+                # Prices until the free quantity is confirmed); surface any stated
+                # free figure, never invent one.
+                _pa = _avail.available_quantity_from_text(row_text)
+                _flag("partial availability — only part of the lot is free; "
+                      + (f"source states {_pa} available — " if _pa else "")
+                      + "confirm the available quantity before ordering")
+            elif _avail.SUBJECT_TO_CONFIRMATION_RE.search(row_text):
+                # Availability genuinely not yet firm for this line — keep price
+                # and quantity, flag for review, hold out of active comparison
+                # until confirmed. (Standing "subject to unsold / prior sale"
+                # boilerplate is excluded in core.availability, so a circular's
+                # blanket caveat does not flag every row.)
+                _flag("availability subject to confirmation — kept for reference, "
+                      "excluded from active comparisons until confirmed")
             # (b) A currency but no price = the amount wasn't captured. Never show
             #     it green (Alder A03 lost its EUR 8.64).
             if (prod.get("currency") and prod.get("currency") not in ("Not Found",)

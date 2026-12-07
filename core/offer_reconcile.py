@@ -33,6 +33,13 @@ import re
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Set
 
+from core.availability import (
+    UNAVAILABLE_RE,
+    PARTIAL_RE,
+    SUBJECT_TO_CONFIRMATION_RE,
+    available_quantity_from_text,
+)
+
 _NOT = {"", "not found", "not stated", "none", "n/a", "-", "—"}
 
 
@@ -1330,24 +1337,11 @@ def apply_superseded_price(offers: List[Dict[str, Any]], source_text: str) -> in
 
 
 # ── No available stock: reserved / sold out / nothing to offer (Samuel 2026-11-25:
-# Estuary Raven "Reserved in full; no stock available for new orders"). ──────────
-_NO_STOCK_RE = re.compile(
-    r"reserved\s+in\s+full|fully\s+reserved|reserved\b[^.]*\bno\s+stock"
-    r"|no\s+stock\s+(?:available|left|remaining)(?:\s+for\s+new\s+orders)?"
-    r"|nothing\s+(?:left|available)\s+to\s+(?:offer|sell)"
-    r"|not\s+available\s+for\s+new\s+orders|sold\s+out|all\s+sold\b"
-    # "All 70 cases SOLD", "Nothing available", "0 available", "no stock offered"
-    # (Samuel 2026-11-26: Northwick W12 Quartz — all 70 sold, previous EUR 36 —
-    # stayed green with 70 "available"; mirror Ashmere A14 Quartz).
-    r"|all\s+[\d,]+\s+(?:cases?|cs|bottles?|btls?|units?|pcs?|pieces?)\s+sold"
-    r"|\bnothing\s+available\b|\b0\s+available\b|\bzero\s+available\b"
-    r"|no\s+stock\s+offered\b|all\s+\d[\d,]*\s+sold\b"
-    # "Prior parcel closed, no balance; retained for accounts" — a closed parcel
-    # with no sellable balance (Samuel 2026-11-25: Grey Inlet C-84 Eider Rock,
-    # stored green at a USD 2/case accounts placeholder).
-    r"|parcel\s+closed|closed\b[^.]*\bno\s+balance|no\s+balance\b"
-    r"|retained\s+for\s+accounts|for\s+accounts\s+only",
-    re.IGNORECASE)
+# Estuary Raven "Reserved in full; no stock available for new orders"). The full
+# UNAVAILABLE vocabulary now lives in core.availability so the Excel path and the
+# text path flag the identical wording (Samuel 2026-12-07: "fully allocated",
+# "already committed", "on hold", "no free stock", …). ──────────────────────────
+_NO_STOCK_RE = UNAVAILABLE_RE
 
 
 def flag_no_available_stock(offers: List[Dict[str, Any]], source_text: str) -> int:
@@ -1389,6 +1383,73 @@ def flag_no_available_stock(offers: List[Dict[str, Any]], source_text: str) -> i
         # that says no price was stated). Earlier code blanked the native price here,
         # which (a) lost the figure and (b) left the EUR price in place, producing an
         # inconsistent, misleading "no price in the row" self-check.
+        _mark(o)
+        changed += 1
+    return changed
+
+
+def flag_partial_availability(offers: List[Dict[str, Any]], source_text: str) -> int:
+    """Samuel 2026-12-07 — distinguish PARTIAL availability from fully
+    unavailable. A line that says only part of the lot is free ("partially
+    reserved", "40 of 95 cases sold", "balance of 12 cases available") is kept
+    visible but flagged for review and excluded from active comparisons until the
+    free quantity is confirmed. We never invent the available figure — if the
+    source states one it is surfaced in the note. UNAVAILABLE wins over PARTIAL
+    (a sold-out line is handled by flag_no_available_stock)."""
+    if not source_text:
+        return 0
+    lines = [l.strip() for l in str(source_text).splitlines() if l.strip()]
+    changed = 0
+    for o in offers:
+        if o.get("_no_stock_flagged") or o.get("_partial_flagged"):
+            continue
+        ln = _row_line_by_amount(o, lines)
+        if not ln or UNAVAILABLE_RE.search(ln) or not PARTIAL_RE.search(ln):
+            continue
+        flags = list(o.get("error_flags") or [])
+        avail = available_quantity_from_text(ln)
+        note = ("partial availability — only part of the lot is free; "
+                + (f"source states {avail} available — " if avail else "")
+                + "confirm the available quantity before ordering")
+        if note not in flags:
+            flags.append(note)
+        o["error_flags"] = flags
+        o["needs_manual_review"] = True
+        o["_partial_flagged"] = True
+        _mark(o)
+        changed += 1
+    return changed
+
+
+def flag_availability_subject_to_confirmation(
+        offers: List[Dict[str, Any]], source_text: str) -> int:
+    """Samuel 2026-12-07 — a line whose AVAILABILITY is genuinely not yet firm
+    ("availability subject to confirmation", "stock TBC", "please confirm
+    availability") is kept with its price/quantity but flagged for review and held
+    out of active comparisons until confirmed. Deliberately does NOT fire on the
+    standing "subject to unsold / prior sale / availability" boilerplate (see
+    core.availability) — that is the normal while-stock-lasts caveat on nearly
+    every circular and must not flag every row. UNAVAILABLE and PARTIAL win."""
+    if not source_text:
+        return 0
+    lines = [l.strip() for l in str(source_text).splitlines() if l.strip()]
+    changed = 0
+    for o in offers:
+        if o.get("_no_stock_flagged") or o.get("_partial_flagged") or o.get("_subject_flagged"):
+            continue
+        ln = _row_line_by_amount(o, lines)
+        if not ln or UNAVAILABLE_RE.search(ln) or PARTIAL_RE.search(ln):
+            continue
+        if not SUBJECT_TO_CONFIRMATION_RE.search(ln):
+            continue
+        flags = list(o.get("error_flags") or [])
+        note = ("availability subject to confirmation — kept for reference, "
+                "excluded from active comparisons until confirmed")
+        if note not in flags:
+            flags.append(note)
+        o["error_flags"] = flags
+        o["needs_manual_review"] = True
+        o["_subject_flagged"] = True
         _mark(o)
         changed += 1
     return changed
