@@ -155,6 +155,32 @@ def process_document_task(self, job_id: str, payload_dict: dict):
                 if redis_manager.use_redis and redis_manager.client:
                     import json as _json
                     redis_manager.client.setex(f"usage:{job_id}", 86400, _json.dumps(_u))
+                # Durable per-file / monthly / per-supplier ledger (Samuel point 6,
+                # 2026-12-08). Attribute spend to the EXTRACTED supplier when known
+                # (more accurate than the sender), falling back to the intake row.
+                try:
+                    from core.intake_log import get_intake
+                    from core import cost_ledger
+                    _ik = get_intake(job_id) or {}
+                    _supl = _ik.get("supplier_name")
+                    _fname = _ik.get("source_filename")
+                    _chan = _ik.get("channel")
+                    try:
+                        _res = redis_manager.get_job_result(job_id) or {}
+                        _prods = _res.get("products") or []
+                        _counts = {}
+                        for _p in _prods:
+                            _s = (_p.get("supplier_name") or "").strip()
+                            if _s:
+                                _counts[_s] = _counts.get(_s, 0) + 1
+                        if _counts:
+                            _supl = max(_counts, key=_counts.get)
+                    except Exception:
+                        pass
+                    cost_ledger.record(job_id, _u, supplier_name=_supl,
+                                       source_filename=_fname, channel=_chan)
+                except Exception as _le:
+                    logger.warning(f"[usage] ledger record failed job={job_id}: {_le}")
             except Exception as _e:
                 logger.error(f"[usage] persist failed job={job_id}: {_e}")
 
@@ -272,7 +298,7 @@ def worker_code_probe():
         pass
     return {
         "host": socket.gethostname(),
-        "build": "recon101",
+        "build": "recon102",
         "my_epoch": _MY_EPOCH,
         "current_epoch": _cur_epoch,
         "is_current": (_MY_EPOCH is not None and _MY_EPOCH == _cur_epoch),

@@ -49,13 +49,50 @@ async def intake_status(limit: int = 50):
     """Live intake feed (Redis-backed): every inbound email/WhatsApp message the
     instant it arrives, with status received/queued → processing → done | failed
     and the error on failure. Lets the dashboard show a file immediately while
-    extraction is still running, and surfaces failed files."""
+    extraction is still running, and surfaces failed files.
+
+    Each row is enriched with ``ai_cost_usd`` — the exact AI cost of that file
+    (0.0 for a no-AI Excel read, null when it was never metered) — so the cost
+    shows right on the import (Samuel point 6, 2026-12-08)."""
     from core.intake_log import list_intakes
+    from core import cost_ledger
     items = list_intakes(limit=limit)
     counts = {}
     for it in items:
         counts[it.get("status")] = counts.get(it.get("status"), 0) + 1
+        try:
+            it["ai_cost_usd"] = cost_ledger.file_cost(it.get("job_id"))
+        except Exception:
+            it["ai_cost_usd"] = None
     return {"total": len(items), "counts": counts, "intakes": items}
+
+
+@router.get("/ai-cost")
+async def ai_cost(month: str = "", files: int = 40):
+    """AI-cost monitoring for the dashboard (Samuel point 6, 2026-12-08):
+
+      - ``current`` : totals + per-supplier breakdown for ``month`` (YYYY-MM),
+                      defaulting to the current UTC month;
+      - ``months``  : every month with spend (for the month picker / trend);
+      - ``totals``  : all-time totals;
+      - ``recent``  : the most recent per-file cost records;
+      - ``pricing`` : the USD-per-million-token rates used for the $ figure.
+
+    Token counts are exact from the OpenAI API; the USD figure is the static
+    rate card — the OpenAI invoice remains the authoritative bill."""
+    from core import cost_ledger
+    from core.openai_client import _PRICE_PER_M
+    m = month.strip() or None
+    return {
+        "current": cost_ledger.month_summary(m),
+        "months": cost_ledger.months(),
+        "totals": cost_ledger.totals(),
+        "recent": cost_ledger.recent_files(limit=max(1, min(files, 200))),
+        "pricing_per_million_usd": _PRICE_PER_M,
+        "note": ("Token counts are exact from OpenAI; the USD figure uses a "
+                 "static rate card — reconcile against the OpenAI invoice for "
+                 "the authoritative bill. Excel files read without AI show $0."),
+    }
 
 
 @router.get("/sources")

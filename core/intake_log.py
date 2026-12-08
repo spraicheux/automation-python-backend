@@ -135,6 +135,19 @@ def clear_intakes(statuses: Optional[List[str]] = None,
         return removed
 
 
+def get_intake(job_id: str) -> Optional[Dict[str, Any]]:
+    """Fetch a single intake entry (or None). Used by the cost ledger to
+    attribute a job's AI spend to its supplier/filename/channel."""
+    r = _r()
+    if not r or not job_id:
+        return None
+    try:
+        raw = r.get(_ENTRY + job_id)
+        return json.loads(raw) if raw else None
+    except Exception:
+        return None
+
+
 def list_intakes(limit: int = 50) -> List[Dict[str, Any]]:
     r = _r()
     if not r:

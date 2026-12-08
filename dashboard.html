@@ -425,6 +425,7 @@
     <button class="nav-tab" id="tab-bestprices" onclick="switchTab('bestprices')">Best Prices</button>
     <button class="nav-tab" id="tab-alerts" onclick="switchTab('alerts')">Alerts <span id="alert-badge" class="alert-badge" hidden>0</span></button>
     <button class="nav-tab" id="tab-intake" onclick="switchTab('intake')">Intake <span id="intake-badge" class="alert-badge" hidden>0</span></button>
+    <button class="nav-tab" id="tab-aicost" onclick="switchTab('aicost')">AI Cost</button>
     <button class="nav-tab primary-tab" onclick="openUploadModal()">+ Upload file</button>
     <button class="nav-tab primary-tab" onclick="openNewOfferModal()">+ New offer</button>
     <div class="stat-chip" id="stat-sources"><b>—</b> Sources</div>
@@ -626,6 +627,18 @@
         <button class="btn btn-outline" onclick="loadIntake()">Refresh</button>
       </div>
       <div class="alerts-list" id="intake-list"><div class="state-box"><div class="spinner"></div><p>Loading intake feed…</p></div></div>
+    </div>
+
+    <div class="page" id="page-aicost">
+      <div class="toolbar" style="justify-content:space-between;flex-wrap:wrap;gap:10px;">
+        <div class="count">AI extraction cost · per file, per month, per supplier</div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <label for="aicost-month" style="color:var(--text-dim);font-size:13px;">Month</label>
+          <select id="aicost-month" onchange="loadAiCost()" style="background:var(--pill);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-family:inherit;font-size:13px;"></select>
+          <button class="btn btn-outline" onclick="loadAiCost()">Refresh</button>
+        </div>
+      </div>
+      <div id="aicost-body"><div class="state-box"><div class="spinner"></div><p>Loading AI cost…</p></div></div>
     </div>
   </main>
 </div>
@@ -1026,7 +1039,7 @@
     currentTab = tab;
     try { localStorage.setItem('oi_tab', tab); } catch (e) {}
     if (tab !== 'intake') { clearTimeout(_intakeTimer); _intakeTimer = null; }
-    ['offers','bestprices','alerts','intake'].forEach(t => {
+    ['offers','bestprices','alerts','intake','aicost'].forEach(t => {
       const tabBtn = document.getElementById('tab-' + t);
       const page = document.getElementById('page-' + t);
       if (tabBtn) tabBtn.classList.toggle('active', t === tab);
@@ -1035,6 +1048,7 @@
     if (tab === 'bestprices' && !document.getElementById('bp-list').dataset.loaded) loadBestPrices(true);
     if (tab === 'alerts') loadAlerts();
     if (tab === 'intake') loadIntake();
+    if (tab === 'aicost') loadAiCost();
   }
 
   // ─── Live intake feed (email + WhatsApp, received → processing → done/failed) ─
@@ -1059,6 +1073,115 @@
       listEl.innerHTML = `<div class="state-box"><p>Could not load the intake feed.</p></div>`;
     }
     if (currentTab === 'intake') { clearTimeout(_intakeTimer); _intakeTimer = setTimeout(loadIntake, 5000); }
+  }
+
+  // ─── AI cost monitoring (per file · per month · per supplier) ────────────────
+  function _fmtUsd(n) {
+    n = Number(n) || 0;
+    if (n === 0) return '$0.00';
+    if (n >= 1) return '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return '$' + n.toFixed(4);
+  }
+  function _fmtMonth(ym) {
+    if (!ym || !/^\d{4}-\d{2}$/.test(ym)) return ym || '';
+    const names = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    const [y, m] = ym.split('-');
+    return (names[parseInt(m, 10) - 1] || m) + ' ' + y;
+  }
+  function _costTile(value, label, sub) {
+    return `<div style="flex:1;min-width:150px;background:var(--pill);border:1px solid var(--border);border-radius:12px;padding:14px 16px;">
+      <div style="font-size:22px;font-weight:700;">${value}</div>
+      <div style="color:var(--text-dim);font-size:12px;margin-top:2px;">${label}</div>
+      ${sub ? `<div style="color:var(--text-dim);font-size:11px;margin-top:4px;">${sub}</div>` : ''}
+    </div>`;
+  }
+
+  async function loadAiCost() {
+    const body = document.getElementById('aicost-body');
+    const sel = document.getElementById('aicost-month');
+    const chosen = sel ? sel.value : '';
+    body.innerHTML = `<div class="state-box"><div class="spinner"></div><p>Loading AI cost…</p></div>`;
+    let data;
+    try {
+      const res = await fetch(`${API_BASE}/api/ai-cost?month=${encodeURIComponent(chosen)}&files=60`,
+        { headers: { 'Authorization': `Bearer ${currentToken}` } });
+      data = await res.json();
+    } catch (e) {
+      body.innerHTML = `<div class="state-box"><p>Could not load AI cost.</p></div>`;
+      return;
+    }
+    const cur = data.current || {};
+    const months = data.months || [];
+    const totals = data.totals || {};
+    const recent = data.recent || [];
+
+    // Month picker — keep the chosen month, default to the newest.
+    if (sel) {
+      const opts = months.map(m =>
+        `<option value="${m.month}">${_fmtMonth(m.month)} — ${_fmtUsd(m.cost_usd)} · ${m.files} file${m.files === 1 ? '' : 's'}</option>`);
+      if (!months.some(m => m.month === cur.month)) {
+        opts.unshift(`<option value="${cur.month}">${_fmtMonth(cur.month)} — ${_fmtUsd(cur.cost_usd)} · ${cur.files} files</option>`);
+      }
+      sel.innerHTML = opts.join('');
+      sel.value = cur.month;
+    }
+
+    const toks = (Number(cur.prompt_tokens || 0) + Number(cur.completion_tokens || 0));
+    const avg = cur.files ? (Number(cur.cost_usd || 0) / cur.files) : 0;
+    const tiles = `<div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px;">
+      ${_costTile(_fmtUsd(cur.cost_usd), _fmtMonth(cur.month) + ' — AI cost', `${cur.calls || 0} API calls`)}
+      ${_costTile(cur.files || 0, 'Files processed this month', `${_fmtUsd(avg)} avg / file`)}
+      ${_costTile(toks.toLocaleString('en-US'), 'Tokens this month', `${Number(cur.prompt_tokens||0).toLocaleString('en-US')} in · ${Number(cur.completion_tokens||0).toLocaleString('en-US')} out`)}
+      ${_costTile(_fmtUsd(totals.cost_usd), 'All-time AI cost', `${totals.files || 0} files · ${totals.months || 0} months`)}
+    </div>`;
+
+    // Per-supplier breakdown for the selected month.
+    const suppliers = cur.suppliers || [];
+    let supHtml;
+    if (!suppliers.length) {
+      supHtml = `<div class="state-box"><p>No AI spend recorded for ${_fmtMonth(cur.month)} yet.</p></div>`;
+    } else {
+      const maxCost = Math.max(...suppliers.map(s => s.cost_usd), 0.0001);
+      supHtml = `<table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <thead><tr style="text-align:left;color:var(--text-dim);border-bottom:1px solid var(--border);">
+          <th style="padding:8px 6px;">Supplier</th><th style="padding:8px 6px;text-align:right;">Files</th>
+          <th style="padding:8px 6px;text-align:right;">AI cost</th><th style="padding:8px 6px;width:38%;">Share</th></tr></thead>
+        <tbody>${suppliers.map(s => {
+          const pct = Math.round((s.cost_usd / maxCost) * 100);
+          const free = s.cost_usd === 0 ? ' <span style="color:#16a34a;font-size:11px;">(no AI)</span>' : '';
+          return `<tr style="border-bottom:1px solid var(--border);">
+            <td style="padding:8px 6px;font-weight:600;">${escapeHtml(s.supplier_name)}${free}</td>
+            <td style="padding:8px 6px;text-align:right;">${s.files}</td>
+            <td style="padding:8px 6px;text-align:right;font-weight:600;">${_fmtUsd(s.cost_usd)}</td>
+            <td style="padding:8px 6px;"><div style="background:var(--accent-dim);border-radius:6px;height:10px;width:${pct}%;min-width:2px;"></div></td>
+          </tr>`;
+        }).join('')}</tbody></table>`;
+    }
+
+    // Recent per-file costs (most recent first).
+    let fileHtml;
+    if (!recent.length) {
+      fileHtml = `<div class="state-box"><p>No files metered yet. The cost of each imported file appears here once it finishes.</p></div>`;
+    } else {
+      fileHtml = recent.map(f => {
+        const when = String(f.recorded_at || '').replace('T', ' ').replace('Z', '');
+        const chan = (f.channel || '—').toUpperCase();
+        const free = (f.cost_usd === 0) ? `<span style="color:#16a34a;">free (no AI)</span>` : _fmtUsd(f.cost_usd);
+        return `<div class="alert-card" style="cursor:default;">
+          <span style="background:var(--pill);border:1px solid var(--border);border-radius:6px;padding:3px 9px;font-size:12px;font-weight:700;min-width:84px;text-align:center;">${free}</span>
+          <div style="flex:1;min-width:0;">
+            <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(f.source_filename || '(no file)')} <span style="color:var(--text-dim);font-weight:400;">· ${chan}</span></div>
+            <div style="color:var(--text-dim);font-size:12px;">supplier: ${escapeHtml(f.supplier_name || '—')} · ${f.calls || 0} calls · ${(Number(f.prompt_tokens||0)+Number(f.completion_tokens||0)).toLocaleString('en-US')} tokens · ${when}</div>
+          </div></div>`;
+      }).join('');
+    }
+
+    body.innerHTML = `${tiles}
+      <div style="font-weight:700;margin:6px 2px 10px;">Spend by supplier · ${_fmtMonth(cur.month)}</div>
+      <div style="background:var(--card);border:1px solid var(--border);border-radius:12px;padding:6px 14px 10px;margin-bottom:20px;">${supHtml}</div>
+      <div style="font-weight:700;margin:6px 2px 10px;">Recent files</div>
+      <div class="alerts-list">${fileHtml}</div>
+      <div style="color:var(--text-dim);font-size:11px;margin-top:14px;line-height:1.5;">${escapeHtml(data.note || '')}</div>`;
   }
 
   async function loadOpenaiStatus() {
@@ -1133,6 +1256,9 @@
                : ((i.products != null) ? ` · ${i.products} products` : '');
     const sup = i.supplier_name ? `supplier: ${escapeHtml(i.supplier_name)}`
               : (i.sender_name ? `from: ${escapeHtml(i.sender_name)}` : '');
+    // Actual AI cost of this file, when it has been metered (0 for no-AI Excel).
+    const costStr = (i.ai_cost_usd == null) ? ''
+      : (i.ai_cost_usd === 0 ? 'AI $0 · no AI' : 'AI ' + _fmtUsd(i.ai_cost_usd));
     const errColor = (st === 'failed') ? '#ef4444' : 'var(--text-dim)';
     const err = i.error ? `<div style="color:${errColor};font-size:12px;margin-top:4px;">${escapeHtml(i.error)}</div>` : '';
 
@@ -1179,7 +1305,7 @@
       <span style="background:${c};color:#fff;border-radius:6px;padding:3px 9px;font-size:11px;font-weight:700;min-width:92px;text-align:center;letter-spacing:.3px;">${(labels[st] || st.toUpperCase())}</span>
       <div style="flex:1;min-width:0;">
         <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(i.source_filename || '(no file)')} <span style="color:var(--text-dim);font-weight:400;">· ${chan}${prod}</span></div>
-        <div style="color:var(--text-dim);font-size:12px;">${sup}${sup && when ? ' · ' : ''}${when}</div>
+        <div style="color:var(--text-dim);font-size:12px;">${sup}${sup && when ? ' · ' : ''}${when}${costStr ? ` · <span title="Actual AI cost of this file">${costStr}</span>` : ''}</div>
         ${progress}${err}
       </div>
       ${retryBtn}
