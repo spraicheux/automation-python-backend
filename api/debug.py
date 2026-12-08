@@ -665,6 +665,21 @@ async def debug_status():
     except Exception as e:
         out["db"]["index_check_error"] = str(e)[:200]
 
+    # B3 parallelism diagnostic (Samuel 2026-12-08). start-prod.sh reads these two
+    # Azure app settings at container boot to drive the Celery pool. If they are
+    # absent here, the settings never reached the container (re-add them in
+    # Configuration → Application settings, exact names, then Save/Restart). If
+    # they are PRESENT with value prefork/4 yet the worker still reports
+    # worker_concurrency=1 (see /worker-probe), the Startup Command is not
+    # `bash start-prod.sh` and is overriding the pool (fix it in Configuration →
+    # General settings → Startup Command). These are operational config, not secrets.
+    out["celery_pool"] = {
+        "CELERY_POOL": {"set": "CELERY_POOL" in os.environ,
+                        "value": os.environ.get("CELERY_POOL")},
+        "CELERY_WORKER_CONCURRENCY": {"set": "CELERY_WORKER_CONCURRENCY" in os.environ,
+                                      "value": os.environ.get("CELERY_WORKER_CONCURRENCY")},
+    }
+
     # Excel env vars (presence only, not values)
     for key in ("MS_CLIENT_ID", "MS_AUTHORITY", "EXCEL_WORKBOOK_PATH",
                 "EXCEL_WORKSHEET", "MSAL_CACHE_KEY", "OPENAI_API_KEY", "REDIS_URL", "DATABASE_URL"):
