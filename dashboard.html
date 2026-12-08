@@ -2315,13 +2315,29 @@
     // A balance the source stated but whose unit it did NOT (Samuel 2026-11-26:
     // Northwick W05 Slate "Balance 275. Neither the balance unit nor the price
     // unit confirmed"): show the number as an unconfirmed balance — never "cs".
-    if (raw === 'unconfirmed' || raw === 'unknown') {
+    // The Excel reader writes the sentinel "units (not stated)" (core/
+    // xlsx_structured.py a0) when the source EXPLICITLY withholds the stock unit
+    // (Valehaven B04 "Do not assume bars or cases", B05 "Neither the balance
+    // unit …"); the text path writes "unconfirmed". Treat the whole not-stated /
+    // unconfirmed family identically so the Excel path never falls through to
+    // the "cs" default below (Samuel 2026-12-08: B04 460 / B05 285 rendered
+    // "460 cs" / "285 cs" although the unit was explicitly unconfirmed).
+    if (raw === 'unconfirmed' || raw === 'unknown' ||
+        raw.includes('not stated') || raw.includes('unconfirmed')) {
       if (qc == null) return nullCell();
       return `<span class="qty-loose" title="The source states this balance but not its unit — unconfirmed; excluded from confirmed stock">${qc} <span style="color:var(--muted)">(unit unconfirmed)</span></span>`;
     }
     if (qc == null) return nullCell();
-    const label = _QTY_UNIT_LABEL[raw] || 'cs';
-    return `<span>${qc} ${label}</span>`;
+    const known = _QTY_UNIT_LABEL[raw];
+    if (known) return `<span>${qc} ${known}</span>`;
+    // An explicit but unmapped unit the source stated (e.g. "gift", "sets",
+    // "cartons") MUST be shown verbatim, never silently relabelled "cs" —
+    // "when the stock unit is unknown the system should never assume cases"
+    // (Samuel 2026-12-08: B02 Ternlight "gift" rendered "18 cs"). Only a
+    // genuinely empty / "unspecified" unit keeps the historical cases default
+    // (handled by _QTY_UNIT_LABEL mapping '' and 'unspecified' → 'cs' above).
+    if (raw) return `<span class="qty-loose" title="Unit as stated by the source — not normalised to cases">${qc} ${escapeHtml(raw)}</span>`;
+    return `<span>${qc} cs</span>`;
   }
 
   function formatMoq(i) {

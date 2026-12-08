@@ -132,8 +132,9 @@ def classify_availability(text: Optional[str]) -> Optional[str]:
 
 def available_quantity_from_text(text: Optional[str]) -> Optional[int]:
     """The explicitly-stated free/available count on a partial line, else None.
-    Used only to enrich the review note — never to overwrite a structured
-    quantity (we don't guess which unit it belongs to)."""
+    Used to enrich the review note, and (Samuel 2026-12-08) — when the count is
+    explicit AND its unit is stated — to retain the free quantity in active
+    comparison via available_quantity_and_field()."""
     if not text:
         return None
     m = _AVAIL_QTY_RE.search(text)
@@ -143,3 +144,49 @@ def available_quantity_from_text(text: Optional[str]) -> Optional[int]:
         return int(m.group(1).replace(",", ""))
     except (TypeError, ValueError):
         return None
+
+
+# Same as _AVAIL_QTY_RE but captures the UNIT, so a retained partial quantity
+# (Samuel 2026-12-08) lands in the correct structured field instead of being
+# guessed. Units are the _UNIT set; map bottles → quantity_bottles, everything
+# else (cases/cs/units/pcs/pieces/bars/sets/cartons) → quantity_case as a plain
+# count. _UNIT carries no pallet alternative, so there is no pallet case here.
+_AVAIL_QTY_UNIT_RE = re.compile(
+    r"(?:balance\s+of\s+)?(\d[\d,]*)\s+"
+    r"(cases?|cs|bottles?|btls?|units?|pcs|pieces?|bars?|sets?|cartons?)"
+    r"\s+(?:are\s+|still\s+|now\s+|only\s+|currently\s+)*"
+    r"(?:available|free|remaining|unsold)",
+    re.IGNORECASE,
+)
+
+
+def available_quantity_and_field(text: Optional[str]):
+    """(count:int, field:str, unit:str) for an EXPLICIT, UNIT-BEARING free figure
+    on a partial line, else None. `field` is the structured quantity column the
+    count belongs in; `unit` is a canonical display unit. Only fires when both
+    the number and its unit are stated unambiguously — that is the gate for
+    retaining a partial quantity in active comparison (Samuel 2026-12-08). An
+    ambiguous or unit-less partial ("partially reserved", "40 of 95 sold")
+    returns None and stays review-gated."""
+    if not text:
+        return None
+    m = _AVAIL_QTY_UNIT_RE.search(text)
+    if not m:
+        return None
+    try:
+        n = int(m.group(1).replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+    u = m.group(2).lower()
+    if u in ("bottle", "bottles", "btl", "btls"):
+        return n, "quantity_bottles", "bottles"
+    if u in ("case", "cases", "cs"):
+        return n, "quantity_case", "cases"
+    if u in ("carton", "cartons"):
+        return n, "quantity_case", "cartons"
+    if u in ("set", "sets"):
+        return n, "quantity_case", "sets"
+    if u in ("bar", "bars"):
+        return n, "quantity_case", "bars"
+    # units / unit / pcs / piece / pieces → a plain piece count
+    return n, "quantity_case", "pieces"

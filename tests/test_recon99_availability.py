@@ -80,16 +80,21 @@ def test_flag_unavailable_new_synonym():
     assert any("reserved" in f.lower() or "sold out" in f.lower() for f in o["error_flags"])
 
 
-def test_flag_partial_keeps_qty_and_notes_available():
+def test_flag_partial_with_explicit_figure_retains_qty_in_comparison():
+    # Samuel 2026-12-08 (point 3) — an explicit, unit-bearing free quantity is
+    # RETAINED as the available quantity and kept in active comparison; no review
+    # gate for partiality alone (an unreliable line is still excluded by its own
+    # price/currency/basis check). Supersedes the recon99 behaviour, which flagged
+    # every partial line for review even when the free figure was explicit.
     src = "W31 — Baz Vodka 1L, 12 cases, EUR 30/case. Partially reserved; 4 cases available."
     offers = [_line_offer("Baz Vodka", 30, 12)]
     assert rec.flag_no_available_stock(offers, src) == 0     # not unavailable
     assert rec.flag_partial_availability(offers, src) == 1
     o = offers[0]
-    assert o["needs_manual_review"] is True
-    assert o.get("quantity_case") == 12                      # qty kept (not nulled)
-    assert any("partial availability" in f for f in o["error_flags"])
-    assert any("4 available" in f for f in o["error_flags"])
+    assert o.get("needs_manual_review") is not True          # kept in comparison
+    assert o.get("quantity_case") == 4.0                     # retained free figure
+    assert o.get("quantity_unit") == "cases"
+    assert "retained as the available quantity" in (o.get("commercial_conditions") or "")
 
 
 def test_flag_subject_to_confirmation_keeps_price():

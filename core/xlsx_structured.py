@@ -2065,14 +2065,36 @@ def extract_structured_products(file_path: str,
                        "not a live offer; excluded from active comparison" if _hist_cleared
                        else "sold out — not available; retained for reference"))
             elif _avail.PARTIAL_RE.search(row_text):
-                # Samuel 2026-12-07 — only PART of the lot is free. Keep the row
-                # and its price visible, flag it for review (excluded from Best
-                # Prices until the free quantity is confirmed); surface any stated
-                # free figure, never invent one.
-                _pa = _avail.available_quantity_from_text(row_text)
-                _flag("partial availability — only part of the lot is free; "
-                      + (f"source states {_pa} available — " if _pa else "")
-                      + "confirm the available quantity before ordering")
+                # Only PART of the lot is free (Samuel 2026-12-07/08).
+                #  • If the supplier states the free quantity EXPLICITLY and with
+                #    its unit ("balance of 12 cases available") we RETAIN that
+                #    figure as the available quantity and keep the line in active
+                #    comparison — no review gate for partiality alone (Samuel
+                #    2026-12-08: "retain that quantity … provided all other
+                #    commercial information is reliable"). Any OTHER commercial
+                #    check (price / currency / basis, below) still flags+excludes
+                #    the row, so an otherwise-unreliable line never slips through.
+                #  • Otherwise ("partially reserved", "40 of 95 sold" — no clean
+                #    free figure) it is genuine uncertainty: keep + flag for
+                #    review, excluded until the free quantity is confirmed.
+                _paf = _avail.available_quantity_and_field(row_text)
+                if _paf:
+                    _pn, _pfield, _punit = _paf
+                    for _qk in ("quantity_case", "quantity_bottles",
+                                "quantity_pallets", "quantity_ftl"):
+                        prod.pop(_qk, None)
+                    prod[_pfield] = float(_pn)
+                    prod["quantity_unit"] = _punit
+                    _pnote = (f"partial lot — supplier states {_pn} {_punit} "
+                              "available; retained as the available quantity")
+                    prod["commercial_conditions"] = (
+                        (prod.get("commercial_conditions") + " | " + _pnote)
+                        if prod.get("commercial_conditions") else _pnote)
+                else:
+                    _pa = _avail.available_quantity_from_text(row_text)
+                    _flag("partial availability — only part of the lot is free; "
+                          + (f"source states {_pa} available — " if _pa else "")
+                          + "confirm the available quantity before ordering")
             elif _avail.SUBJECT_TO_CONFIRMATION_RE.search(row_text):
                 # Availability genuinely not yet firm for this line — keep price
                 # and quantity, flag for review, hold out of active comparison

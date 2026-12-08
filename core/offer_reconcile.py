@@ -38,6 +38,7 @@ from core.availability import (
     PARTIAL_RE,
     SUBJECT_TO_CONFIRMATION_RE,
     available_quantity_from_text,
+    available_quantity_and_field,
 )
 
 _NOT = {"", "not found", "not stated", "none", "n/a", "-", "—"}
@@ -1406,6 +1407,29 @@ def flag_partial_availability(offers: List[Dict[str, Any]], source_text: str) ->
         ln = _row_line_by_amount(o, lines)
         if not ln or UNAVAILABLE_RE.search(ln) or not PARTIAL_RE.search(ln):
             continue
+        # Samuel 2026-12-08 — an EXPLICIT, unit-bearing free quantity ("balance of
+        # 12 cases available") is retained as the available quantity and kept in
+        # active comparison (no review gate for partiality alone). Any other
+        # commercial flag already set on the row still excludes it, so this never
+        # promotes an unreliable line. Mirror of the Excel path (xlsx_structured).
+        paf = available_quantity_and_field(ln)
+        if paf:
+            pn, pfield, punit = paf
+            for qk in ("quantity_case", "quantity_bottles",
+                       "quantity_pallets", "quantity_ftl"):
+                o.pop(qk, None)
+            o[pfield] = float(pn)
+            o["quantity_unit"] = punit
+            note = (f"partial lot — supplier states {pn} {punit} available; "
+                    "retained as the available quantity")
+            cc = o.get("commercial_conditions") or ""
+            if note not in cc:
+                o["commercial_conditions"] = (cc + " | " + note) if cc else note
+            o["_partial_flagged"] = True
+            _mark(o)
+            changed += 1
+            continue
+        # No clean free figure → genuine uncertainty: keep + flag + exclude.
         flags = list(o.get("error_flags") or [])
         avail = available_quantity_from_text(ln)
         note = ("partial availability — only part of the lot is free; "
