@@ -282,6 +282,7 @@
     .peer-count { font-size: 11px; color: var(--muted); letter-spacing: 0.03em; }
     .peer-best-price { font-family: 'DM Mono', monospace; font-weight: 700; color: var(--green); font-size: 15px; }
     .bp-peer.unqualified .peer-best-price { color: #eab308; }
+    .peer-best-price.nocurrent { color: var(--text-dim); font-weight: 600; }
     .peer-best-sub { font-size: 11px; color: var(--text-dim); font-weight: 500; margin-left: 6px; letter-spacing: 0.02em; }
     .ean-badge { display: inline-block; margin-left: 10px; font-size: 10px; letter-spacing: 0.08em; padding: 2px 7px; border-radius: 6px; font-family: 'DM Mono', monospace; font-weight: 600; }
     .ean-badge.ok { background: rgba(52,211,153,0.10); color: var(--green); }
@@ -1251,7 +1252,14 @@
     const st = (i.status || 'queued');
     const c = colors[st] || '#64748b';
     const chan = (i.channel || '—').toUpperCase();
-    const when = String(i.received_at || '').replace('T', ' ').replace('Z', '');
+    // R12 (Samuel 2026-12-09): server stamps are UTC ("…Z"). Display them in the
+    // viewer's LOCAL time, not the raw UTC clock with the Z stripped — that made
+    // a 09:04 UTC import read as "09:04" to a Paris (UTC+1) viewer whose wall
+    // clock said 10:04, the apparent one-hour offset.
+    const when = i.received_at
+      ? new Date(i.received_at).toLocaleString('en-GB',
+          { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      : '';
     const prod = (st === 'request') ? ' · buy inquiry (RFQ)'
                : ((i.products != null) ? ` · ${i.products} products` : '');
     const sup = i.supplier_name ? `supplier: ${escapeHtml(i.supplier_name)}`
@@ -3175,9 +3183,15 @@
       const termsLabel = p.is_qualified
         ? `<span class="peer-terms"><b>${escapeHtml(p.incoterm || '—')}</b> · ${escapeHtml(p.location || '—')}</span>`
         : `<span class="peer-terms unqualified" title="Incoterm or location unknown for at least one offer — Best Price on this peer is not trusted">Commercial terms unknown</span>`;
-      const bestNumber = bestUnit != null
-        ? `<span class="peer-best-price">€${Number(bestUnit).toFixed(2)}<span class="peer-best-sub">/bottle · ${escapeHtml(p.best_supplier || '—')}</span></span>`
-        : '<span class="peer-best-price">—</span>';
+      // R10: a green best price must be an active offer. When every offer in the
+      // peer is expired/ineligible, show "No current offer" and label the price a
+      // historical reference, never a live green quote.
+      const noCurrent = (p.has_current_offer === false) || (p.best_is_expired === true);
+      const bestNumber = bestUnit == null
+        ? '<span class="peer-best-price">—</span>'
+        : noCurrent
+          ? `<span class="peer-best-price nocurrent" title="No eligible active offer in this peer — the figure below is a historical reference, not a current quote">No current offer<span class="peer-best-sub">historical €${Number(bestUnit).toFixed(2)} · ${escapeHtml(p.best_supplier || '—')}</span></span>`
+          : `<span class="peer-best-price">€${Number(bestUnit).toFixed(2)}<span class="peer-best-sub">/bottle · ${escapeHtml(p.best_supplier || '—')}</span></span>`;
       const qualBadge = p.is_qualified
         ? `<span class="qual-pip ok" title="Both incoterm and location known for every offer in this peer group">qualified</span>`
         : `<span class="qual-pip warn" title="One or more offers in this peer group have unknown incoterm or location. Best Price shown but not trusted.">unverified</span>`;

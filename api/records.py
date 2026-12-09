@@ -1025,6 +1025,14 @@ async def get_best_prices(
                 "location": head.location,
                 "is_qualified": qualified,
                 "has_active_offers": len(active_rows) > 0,
+                # R10 (Samuel 2026-12-09): a GREEN headline must be backed by an
+                # identifiable ACTIVE offer. When every offer in the peer is
+                # expired/ineligible, best_row falls through to an expired row —
+                # flag it so the UI shows "No current offer" and labels the price
+                # historical instead of a live green quote (the €0.47 Ashmere Quay
+                # headline whose six entries were all EXPIRED).
+                "has_current_offer": bool(active_rows or historical_rows),
+                "best_is_expired": bool(_is_expired(best_row)),
                 "supplier_count": len({(r.supplier_name or r.sender_email or '')
                                        for r in pg_rows
                                        if not _is_unidentified_supplier(r)}),
