@@ -1437,9 +1437,13 @@ def _apply_round4_shape_fixes(safe_data: dict, body: str = "") -> None:
         v = str(v or '').strip().upper()
         return 'EXW' if v.startswith('EX') else v
 
-    # (1) incoterm → location pairing (explicit disjunction only)
-    src_pairs = raw if _R4_DISJ_RE.search(raw) else (body or '')
-    dm = _R4_DISJ_RE.search(src_pairs)
+    # (1) incoterm → location pairing (explicit disjunction only). Use ONLY the
+    # row's OWN text (raw, or its own doc-block when raw is empty) — NEVER the
+    # whole document body: a disjunction is a per-row construct, and borrowing
+    # another row's "EXW X or DAP Y" cross-contaminated locations (Samuel
+    # 2026-12-09 R7 — HL1207 E02 'DAP Bordeaux' took E12's 'DAP Bordeaux. Single
+    # parcel …' and became 'Bordeaux Single').
+    dm = _R4_DISJ_RE.search(row_src)
     if dm:
         pairs = {_norm_ic(dm.group(1)): dm.group(2).strip(' .,-'),
                  _norm_ic(dm.group(3)): dm.group(4).strip(' .,-')}
@@ -2953,6 +2957,26 @@ def _enforce_review_gate(orm_rows: list, stored: list, source_text: str,
     return n
 
 
+_SRC_REF_RE = re.compile(r'(?m)^\s*(?:>|\*|•|·|-)?\s*([A-Z]{1,3}\d{1,3}(?:[-/]R?\d+)?)\b')
+
+
+def _source_ref_tokens(source_text: str) -> list:
+    """Distinct line-start reference tokens in a ref-tagged circular (W01…W09,
+    E01…E12, A14, B07). Used by the self-check to catch a sell-side line the
+    extractor silently dropped even when it has no price to reconcile on (Samuel
+    2026-12-09 R4 — FB1207 W09 'no firm quote yet' vanished and the import still
+    reported complete)."""
+    if not source_text:
+        return []
+    seen, out = set(), []
+    for m in _SRC_REF_RE.finditer(str(source_text)):
+        r = m.group(1).upper()
+        if r not in seen:
+            seen.add(r)
+            out.append(r)
+    return out
+
+
 def _refresh_selfcheck(job_id: str, source_text: str) -> None:
     """Re-run the tier-2 self-check on the CURRENT stored rows and overwrite the
     source's reconciliation, so the dashboard/export banner reflects the
@@ -2994,7 +3018,26 @@ def _refresh_selfcheck(job_id: str, source_text: str) -> None:
                 src_fid = []
             result = {"missed": missed, "phantom": phantom,
                       "field_issues": field_issues, "source_fidelity": src_fid}
-            any_issue = missed or phantom or field_issues or src_fid
+            # R4 (Samuel 2026-12-09): a reference-based completeness guard. The
+            # price-keyed reconciler cannot see a dropped NO-PRICE line (FB1207
+            # W09). Count the source's line-start refs; when a ref-tagged circular
+            # lists more references than rows imported, surface it for review
+            # instead of reporting a clean import. Conservative: only on a clearly
+            # ref-tagged source (>=3 refs) and only in the under-import direction.
+            ref_tokens = _source_ref_tokens(source_text)
+            ref_gap = None
+            if len(ref_tokens) >= 3 and len(ref_tokens) > len(stored):
+                ref_gap = {
+                    "source_refs": len(ref_tokens), "imported": len(stored),
+                    "refs": ref_tokens,
+                    "note": (f"source lists {len(ref_tokens)} references "
+                             f"({', '.join(ref_tokens[:12])}"
+                             f"{'…' if len(ref_tokens) > 12 else ''}) but "
+                             f"{len(stored)} rows were imported — verify none were "
+                             f"dropped before relying on this import"),
+                }
+                result["ref_completeness"] = ref_gap
+            any_issue = missed or phantom or field_issues or src_fid or ref_gap
             # Reader-agnostic ENFORCEMENT: flag every row the validation cannot
             # confirm and keep it out of Best Prices / history / alerts, not just
             # in the banner (Samuel 2026-11-25). orm_rows ↔ stored are aligned.
@@ -3013,8 +3056,9 @@ def _refresh_selfcheck(job_id: str, source_text: str) -> None:
                 # adjust when the source text was available to self-check against.
                 if source_text:
                     sf.imported_row_count = len(stored)
-                    sf.expected_row_count = len(stored) + len(missed)
-                    sf.import_incomplete = bool(missed)
+                    sf.expected_row_count = max(len(stored) + len(missed),
+                                                ref_gap["source_refs"] if ref_gap else 0)
+                    sf.import_incomplete = bool(missed) or bool(ref_gap)
                 db.commit()
             elif _enforced:
                 db.commit()

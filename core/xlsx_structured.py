@@ -2579,6 +2579,7 @@ def extract_structured_products(file_path: str,
             if re.fullmatch(r"[A-Za-z]{1,3}\d{1,3}", _sref):
                 _p["product_reference"] = _sref
     _split_structured_alt_delivery(products)
+    _split_structured_disjunction_delivery(products)
     logger.info(f"[xlsx_structured] extracted {len(products)} product(s) from "
                 f"{recognised_sheets} structured sheet(s)")
     return products
@@ -2670,6 +2671,82 @@ def _split_structured_alt_delivery(products: List[Dict[str, Any]]) -> None:
                 tgt["commercial_conditions"] = (cc + " | " if cc else "") + nt
             tgt["_stock_pool"] = str(pool)
             tgt["_structured_source"] = (tgt.get("_structured_source") or "") + f"|pool:{incoterm if tgt is alt else (o.get('incoterm') or '')}"
+        products.append(alt)
+
+
+# Disjunction delivery stated plainly (no "alternatively/also" lead-in): the
+# Delivery cell gives "EXW Rotterdam or DAP Bordeaux" and the second leg's price
+# sits elsewhere in the row ("DAP Bordeaux EUR 156/case"), for one shared parcel
+# (Samuel 2026-12-09 R5 — HL1207 E12 lost its DAP €156 leg; only the EXW €138
+# leg was stored). Emit the co-equal second leg; one stock pool, counted once.
+_DELIVERY_DISJ_RE = re.compile(
+    r"\b(?:EXW|DAP|DDP|FCA|CIF|FOB|CFR|CPT)\s+[A-Z][A-Za-z]+\s+or\s+"
+    r"(?:EXW|DAP|DDP|FCA|CIF|FOB|CFR|CPT)\s+[A-Z][A-Za-z]+", re.IGNORECASE)
+_ALT_DISJ_LEG_RE = re.compile(
+    r"\b(EXW|DAP|DDP|FCA|CIF|FOB|CFR|CPT)\s+([A-Z][A-Za-z]+)\s+"
+    r"(?:EUR|USD|GBP|CHF|€|\$|£)?\s*([\d.,]+)\s*(?:/|\bper\b)\s*case", re.IGNORECASE)
+_PARCEL_QTY_RE = re.compile(r"(?:single\s+)?parcel\s+of\s+(\d[\d,]*)\s+cases?", re.IGNORECASE)
+
+
+def _split_structured_disjunction_delivery(products: List[Dict[str, Any]]) -> None:
+    import copy as _copy
+    for o in list(products):
+        rt = str(o.get("_row_text") or "")
+        if not rt or o.get("_stock_pool") or not _DELIVERY_DISJ_RE.search(rt):
+            continue
+        if not re.search(r"same\s+parcel|same\s+stock|one\s+parcel|choose\s+one|"
+                         r"either\s+(?:term|delivery|option)", rt, re.IGNORECASE):
+            continue
+        base_ic = (o.get("incoterm") or "").upper()
+        # Lot quantity from "Single parcel of N cases" when the base has none.
+        if o.get("quantity_case") is None and o.get("quantity_bottles") is None:
+            _pq = _PARCEL_QTY_RE.search(rt)
+            if _pq:
+                try:
+                    o["quantity_case"] = float(_pq.group(1).replace(",", ""))
+                    o["quantity_unit"] = o.get("quantity_unit") or "cases"
+                except (TypeError, ValueError):
+                    pass
+        # The OTHER leg's incoterm/place/price (not the base's own).
+        leg = None
+        for mm in _ALT_DISJ_LEG_RE.finditer(rt):
+            ic = mm.group(1).upper()
+            if ic and ic != base_ic:
+                try:
+                    leg = (ic, (mm.group(2) or "").strip(),
+                           float(str(mm.group(3)).replace(",", ".")))
+                except (TypeError, ValueError):
+                    leg = None
+                if leg:
+                    break
+        if not leg:
+            continue
+        ic, place, alt_case = leg
+        alt = _copy.deepcopy(o)
+        alt["incoterm"] = ic
+        if place:
+            alt["location"] = place
+        alt["price_per_case"] = alt_case
+        _upc = o.get("units_per_case")
+        try:
+            alt["price_per_unit"] = round(alt_case / float(_upc), 4) if _upc and float(_upc) > 0 else None
+        except (TypeError, ValueError, ZeroDivisionError):
+            alt["price_per_unit"] = None
+        if (o.get("currency") or "").upper() == "EUR":
+            alt["price_per_case_eur"] = alt_case
+            alt["price_per_unit_eur"] = alt["price_per_unit"]
+        else:
+            alt["price_per_case_eur"] = None
+            alt["price_per_unit_eur"] = None
+        pool = o.get("product_reference") or o.get("supplier_reference") or (o.get("brand") or "stock")
+        for tgt, other in ((o, ic), (alt, base_ic)):
+            nt = (f"One stock pool ({pool} counted once): this "
+                  f"{(tgt.get('incoterm') or '').upper()} and the {other} offer are the "
+                  f"SAME stock — take from either, not both.")
+            cc = tgt.get("commercial_conditions") or ""
+            if "one stock pool" not in cc.lower():
+                tgt["commercial_conditions"] = (cc + " | " if cc else "") + nt
+            tgt["_stock_pool"] = str(pool)
         products.append(alt)
 
 

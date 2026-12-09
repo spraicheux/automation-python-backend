@@ -60,3 +60,51 @@ def test_e10_price_conflict_flagged(tmp_path):
     rows = extract_structured_products(str(p)) or []
     r = next(r for r in rows if "Copper Inlet" in r["product_name"])
     assert any("conflict" in f.lower() and "26" in f for f in (r.get("error_flags") or []))
+
+
+# ── R5: E12 disjunction delivery → two co-equal legs, one shared lot ─────────
+def test_e12_disjunction_two_legs(tmp_path):
+    openpyxl = pytest.importorskip("openpyxl")
+    from core.xlsx_structured import extract_structured_products
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = "Mixed"
+    ws.append(["Ref", "Product", "Pack", "Condition", "Delivery",
+               "Stock / availability", "Offer price EUR", "Price basis", "Valid until"])
+    ws.append(["E12", "Harbor Loom Blended Whisky 70cl 40%", "6 bottles per case",
+               "Retail sealed", "EXW Rotterdam or DAP Bordeaux",
+               "Single parcel of 12 cases. Choose one delivery option for the same parcel. DAP Bordeaux EUR 156/case",
+               "138", "per case EXW Rotterdam", ""])
+    p = tmp_path / "E12.xlsx"; wb.save(p)
+    legs = [r for r in (extract_structured_products(str(p)) or [])
+            if "Harbor Loom" in r.get("product_name", "")]
+    by_ic = {r.get("incoterm"): r for r in legs}
+    assert set(by_ic) == {"EXW", "DAP"}                       # two legs
+    assert by_ic["EXW"].get("price_per_case") == 138.0
+    assert by_ic["DAP"].get("price_per_case") == 156.0
+    assert by_ic["DAP"].get("location") == "Bordeaux"
+    assert by_ic["EXW"].get("quantity_case") == 12.0          # one lot of 12
+    assert by_ic["DAP"].get("quantity_case") == 12.0
+    assert all("one stock pool" in (r.get("commercial_conditions") or "").lower() for r in legs)
+
+
+# ── R7: a disjunction in ANOTHER row's text must not contaminate this row's
+#       location ("Bordeaux Single" leaked from E12's "Single parcel") ────────
+def test_r7_no_cross_row_location_contamination():
+    from workers.processor import _apply_round4_shape_fixes
+    e02 = {"incoterm": "DAP", "location": "Bordeaux",
+           "_raw_row_text": "E02 Kestrel Wharf Dry Gin 70cl 43%, DAP Bordeaux, 20 cases physically free, 126 per case"}
+    body = ("E02 Kestrel Wharf Dry Gin, DAP Bordeaux.\n"
+            "E12 Harbor Loom Blended Whisky, EXW Rotterdam or DAP Bordeaux. "
+            "Single parcel of 12 cases. DAP Bordeaux EUR 156/case")
+    _apply_round4_shape_fixes(e02, body)
+    assert e02["location"] == "Bordeaux"      # NOT "Bordeaux Single"
+
+
+# ── R4: ref-completeness — a source ref with no imported row is surfaced ─────
+def test_r4_source_ref_count():
+    from workers.processor import _source_ref_tokens
+    fb = ("Firth & Barrow Wholesale — FB1207\n"
+          "W01 ...\nW02 ...\nW03 ...\nW07 ...\nW08 ...\nW09 Copper Inlet, no firm quote yet.")
+    refs = _source_ref_tokens(fb)
+    assert "W09" in refs and len(refs) == 6
+    # a plain correction note carries no refs → no false completeness flag
+    assert _source_ref_tokens("Correction to FB1207 W01 only. Replace its price.") == []
