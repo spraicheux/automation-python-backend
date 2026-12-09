@@ -109,19 +109,23 @@ def _mk(uid, od, dr, price, sup, upc=12, cur="EUR", ean="5901041000956"):
 
 
 class TestAlertFallbackDateGuard:
-    def test_received_date_fallback_row_does_not_fire(self):
+    def test_received_date_fallback_row_fires_labelled(self):
+        # Samuel 2026-12-09 R8 (reverses the earlier guard): an offer with no
+        # stated date that arrived through live intake IS a fresh commercial
+        # event — it now fires, using its received date as the freshness anchor,
+        # LABELLED freshness="import_date" so it is never passed off as a
+        # supplier-stated date.
         db = _session()
         now = datetime.utcnow()
-        # Prior real offer (midnight = document-dated), well-priced
         db.add(_mk("prior", datetime(2026, 9, 1, 0, 0, 0),
                     datetime(2026, 9, 1, 0, 0, 0), 20.0, "A"))
-        # Current row: offer_date == date_received to the microsecond,
-        # non-midnight time → fallback. Must NOT trigger an alert.
+        # Current row: offer_date == date_received (no stated document date).
         db.add(_mk("fallback_row", now, now, 10.0, "B"))
         db.commit()
         alerts = _list_alerts(days=30, limit=50, db=db)["alerts"]
-        assert all(a["current"]["uid"] != "fallback_row" for a in alerts), \
-            "a received-date-fallback row must not fire alerts"
+        fired = [a for a in alerts if a["current"]["uid"] == "fallback_row"]
+        assert fired, "an undated live-intake new best must now fire (R8)"
+        assert fired[0].get("freshness") == "import_date"
 
     def test_real_document_date_still_fires(self):
         db = _session()

@@ -117,35 +117,26 @@ def list_alerts(
         if any(ean_key(r.ean_code) in _cross_cat_eans for r in rows):
             continue
 
-        # Chronological order BY offer_date only — Samuel R-06/R-12: a row
-        # whose source gave no commercial offer_date (U01) must not be
-        # treated as "the latest commercial event". Undated rows sort to
-        # the start (datetime.min) so they only ever appear as prior
-        # history, never as the alert's "current". The prior-set filter
-        # below also excludes them from best-prior computation.
-        rows = sorted(rows, key=lambda x: x.offer_date or datetime.min)
+        # Effective date = the stated offer_date, or (Samuel 2026-12-09 R8) the
+        # date the offer ARRIVED through live intake when the supplier stated
+        # none. A live WhatsApp/email offer with no written date is still a fresh
+        # commercial event, so its received date is the freshness anchor (the
+        # alert is labelled 'freshness: import date' so it's never passed off as a
+        # supplier-stated date). A DATED historical offer still carries its own
+        # old offer_date and is excluded by the cutoff below — so bulk historical
+        # backfills do not fire stale alerts (the original R-06/R-12 protection).
+        def _when(r):
+            return r.offer_date or r.date_received
+        rows = sorted(rows, key=lambda x: _when(x) or datetime.min)
         latest = rows[-1]
 
-        # Freshness gate: use offer_date ONLY — never fall back to
-        # created_at.  A historical file ingested today for validation
-        # purposes has created_at=today but offer_date=April/June/Sept.
-        # Using created_at as a fallback would fire stale "alerts" for
-        # every historical low in those files; that's not actionable.
-        # If offer_date is absent we have no way to know whether the
-        # offer is genuinely fresh — skip it (conservative, safe).
-        if not latest.offer_date or latest.offer_date < cutoff:
+        _lw = _when(latest)
+        if not _lw or _lw < cutoff:
             continue
-        # Received-date fallback guard: ingest once stored offer_date =
-        # datetime.utcnow() when the extractor returned no document date.
-        # Those rows carry offer_date == date_received to the microsecond and
-        # a non-midnight time component. They are NOT a verified commercial
-        # offer date, so they must not fire 'new best price' / freshness
-        # alerts. Detection is deterministic from stored data (no new field):
-        od = latest.offer_date
-        dr = latest.date_received
-        if dr is not None and od == dr and (
-                od.hour or od.minute or od.second or od.microsecond):
-            continue
+        # Did this alert's freshness come from the import date (no stated offer
+        # date) rather than a supplier-written date? Used only to label the alert.
+        _latest_undated = latest.offer_date is None or (
+            latest.date_received is not None and latest.offer_date == latest.date_received)
 
         # Same-batch guard: a supplier can list the same SKU twice at
         # different prices in a single file (Samuel: Dior J'Adore €89 vs €96,
@@ -155,12 +146,12 @@ def list_alerts(
         # (older-than-current). Rows with the same supplier and same date
         # are same-batch duplicates and excluded from the prior-set.
         _latest_sup = (latest.supplier_name or "").strip().lower()
-        _latest_date = latest.offer_date
+        _latest_date = _when(latest)
         prior = [
             r for r in rows[:-1]
             if ((r.supplier_name or "").strip().lower() != _latest_sup)
-            or (r.offer_date is not None and _latest_date is not None
-                and r.offer_date < _latest_date)
+            or (_when(r) is not None and _latest_date is not None
+                and _when(r) < _latest_date)
         ]
         if not prior:
             continue
@@ -208,7 +199,11 @@ def list_alerts(
                     "not found", "notfound", "not-found", "unknown", "n/a",
                     "na", "none", "-", "?"):
                 return False
-            if r.offer_date is None:
+            # R8 (Samuel 2026-12-09): an offer with no stated date is still
+            # eligible when it arrived through live intake (its received date is
+            # the freshness anchor). Only a row with neither a stated date nor a
+            # received date is undatable and ineligible.
+            if _when(r) is None:
                 return False
             # R-07: a row the supplier explicitly superseded is not an
             # eligible current price for new-best/competitive comparisons.
@@ -279,10 +274,14 @@ def list_alerts(
 
         delta_pct = ((cur_price - best_prior_price) / best_prior_price) * 100
 
+        if _latest_undated:
+            message = (message or "") + " — freshness: import date (supplier stated no offer date)"
+
         alerts.append({
             "type": alert_type,
             "peer_group_id": k,
-            "created_at": (latest.offer_date or latest.created_at).isoformat(),
+            "created_at": (_when(latest) or latest.created_at).isoformat(),
+            "freshness": "import_date" if _latest_undated else "offer_date",
             "product": {
                 "brand": latest.brand,
                 "name": latest.product_name,
@@ -299,7 +298,7 @@ def list_alerts(
                 "uid": latest.uid,
                 "supplier": latest.supplier_name,
                 "price_eur": cur_price,
-                "offer_date": (latest.offer_date or latest.created_at).isoformat(),
+                "offer_date": (_when(latest) or latest.created_at).isoformat(),
                 "source_filename": latest.source_filename,
                 "custom_status": latest.custom_status,
             },
