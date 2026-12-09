@@ -1445,8 +1445,15 @@ def _apply_round4_shape_fixes(safe_data: dict, body: str = "") -> None:
     # parcel …' and became 'Bordeaux Single').
     dm = _R4_DISJ_RE.search(row_src)
     if dm:
-        pairs = {_norm_ic(dm.group(1)): dm.group(2).strip(' .,-'),
-                 _norm_ic(dm.group(3)): dm.group(4).strip(' .,-')}
+        # Strip a trailing non-place word the place-capture may have swept up when
+        # the next sentence starts with a capitalised noun ("DAP Bordeaux. Single
+        # parcel …" → place 'Bordeaux Single'). Keep only the place token(s).
+        def _place(v):
+            v = str(v or '').strip(' .,-')
+            return re.sub(r'\s+(?:single|parcel|stock|lot|available|free|only|'
+                          r'cases?|bottles?|units?)\b.*$', '', v, flags=re.IGNORECASE).strip()
+        pairs = {_norm_ic(dm.group(1)): _place(dm.group(2)),
+                 _norm_ic(dm.group(3)): _place(dm.group(4))}
         row_ic = _norm_ic(safe_data.get('incoterm'))
         if row_ic in pairs and str(safe_data.get('location') or '') != pairs[row_ic]:
             safe_data['location'] = pairs[row_ic]
