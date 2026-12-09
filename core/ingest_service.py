@@ -102,6 +102,61 @@ _SUPPLIER_PATTERNS = [
     re.compile(r'^[>\s]*von\s*:\s*(.+)$', re.IGNORECASE),
 ]
 
+# Organisation designators that mark a company name (not a person). Used to pull
+# the supplier from an email SUBJECT lead ("Hillside Ledger Wholesale HL1207 | …")
+# or a SIGN-OFF block ("Regards,\nHillside Ledger Wholesale") when no explicit
+# SUPPLIER:/From: marker exists. Anchoring on these means a personal signature
+# ("Regards, John") is never taken as a supplier (Samuel 2026-12-09 HL1207 — the
+# supplier lived only in the covering email's subject + signature, so all 11 rows
+# stored "Not Found" and lost every Best Prices comparison).
+_COMPANY_SUFFIX = re.compile(
+    r'\b(?:wholesale|wholesalers|merchants|trading|traders|trade|drinks|'
+    r'spirits|wines?|beverages?|liquors?|imports?|exports?|distribution|'
+    r'distributors?|supplies|provisions|logistics|holdings?|group|partners|'
+    r'international|ltd|limited|b\.?v\.?|gmbh|s\.?a\.?|s\.?l\.?|sarl|a\.?g\.?|'
+    r'inc|llc)\b',
+    re.IGNORECASE)
+_SIGNOFF_RE = re.compile(
+    r'^\s*(?:kind\s+regards|best\s+regards|warm\s+regards|regards|best\s+wishes|'
+    r'many\s+thanks|thanks\s+(?:and\s+regards)?|thank\s+you|cheers|sincerely|'
+    r'yours\s+(?:faithfully|sincerely|truly)?|br|b/r)\b[\s,.!-]*$',
+    re.IGNORECASE)
+# A trailing offer-reference token that commonly follows the supplier in a subject
+# line: HL1207, FB1207-R1, NQ-1201, AQ1126.
+_REF_TOKEN = re.compile(r'\b[A-Z]{2,5}[-\s]?\d{2,6}(?:-?R\d+)?\b')
+
+
+def _supplier_from_subject_lead(line: Optional[str]) -> Optional[str]:
+    """A subject / first line of the form 'Company <REF> | …' → the leading
+    company name, when it carries a company designator AND the structural
+    separator-or-ref is present (so a plain 'Weekly Wines Offer' is not grabbed)."""
+    if not line:
+        return None
+    s = line.strip().lstrip('>').strip()
+    had_sep = bool(re.search(r'[—–|:/]', s))
+    cut = re.split(r'\s*[—–|:/]\s*', s, maxsplit=1)[0]
+    mref = _REF_TOKEN.search(cut)
+    if mref:
+        cut = cut[:mref.start()].strip()
+    if (had_sep or mref) and _COMPANY_SUFFIX.search(cut) and len(cut.split()) >= 2:
+        return _clean_supplier(cut)
+    return None
+
+
+def _supplier_from_signature(text: Optional[str]) -> Optional[str]:
+    """A sign-off line ('Regards,') immediately followed by a company-designated
+    name line ('Hillside Ledger Wholesale')."""
+    if not text:
+        return None
+    lines = [ln.strip() for ln in text.splitlines()]
+    for i, ln in enumerate(lines):
+        if _SIGNOFF_RE.match(ln):
+            for nxt in lines[i + 1:i + 4]:
+                if not nxt:
+                    continue
+                return _clean_supplier(nxt) if _COMPANY_SUFFIX.search(nxt) else None
+    return None
+
 
 def _clean_supplier(name: str) -> Optional[str]:
     name = (name or "").strip().strip('"\'')
@@ -141,6 +196,22 @@ def detect_supplier_from_text(*texts: Optional[str]) -> Optional[str]:
                     name = _clean_supplier(m.group(1))
                     if name:
                         return name
+    # Pass 3: a sign-off block naming a company ("Regards,\nHillside Ledger
+    # Wholesale"). Company-designator-anchored, so a personal sign-off is skipped.
+    for t in blocks:
+        name = _supplier_from_signature(t)
+        if name:
+            return name
+    # Pass 4: a subject / first line leading with the company before the offer
+    # reference ("Hillside Ledger Wholesale HL1207 | Rotterdam / Bordeaux").
+    for t in blocks:
+        for line in t.splitlines():
+            if not line.strip():
+                continue
+            name = _supplier_from_subject_lead(line)
+            if name:
+                return name
+            break  # only the first non-empty line of each block
     return None
 
 

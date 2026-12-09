@@ -59,6 +59,21 @@ UNAVAILABLE_RE = re.compile(
     r"|allocated\s+to\s+(?:another|a\s+customer|a\s+buyer)"
     r"|fully\s+committed|already\s+committed|committed\s+in\s+full"
     r"|committed\s+to\s+(?:another|a\s+customer|a\s+buyer)"
+    # all N <unit> committed / reserved / allocated / spoken for (Samuel
+    # 2026-12-09 FB1207 W02 "54 cs … every case is on a confirmed load").
+    r"|all\s+\d[\d,]*\s+" + _UNIT + r"\s+(?:are\s+)?(?:committed|reserved|allocated|spoken\s+for)"
+    # entire lot / parcel under an earlier or prior sale; dispatch holds
+    # shipping instructions for the whole lot (HL1207 E04).
+    r"|(?:entire|whole)\s+lot\s+(?:is\s+)?under\s+an?\s+(?:earlier|prior|existing|previous)\s+sale"
+    r"|under\s+an?\s+(?:earlier|prior|existing|previous)\s+sale"
+    r"|shipping\s+instructions\s+for\s+the\s+(?:entire|whole)\s+lot"
+    # on a confirmed load for another/earlier buyer; nothing can be booked
+    # (FB1207 W02).
+    r"|on\s+a\s+confirmed\s+load|confirmed\s+load\s+for\s+an?(?:other|\s+earlier)"
+    r"|nothing\s+can\s+be\s+booked|can(?:no|')?t\s+be\s+booked|cannot\s+be\s+booked"
+    # allocation / lot / parcel subsequently withdrawn by the seller (HL1207 E08).
+    r"|(?:allocation|lot|parcel|stock|balance)\s+(?:subsequently\s+|since\s+)?withdrawn"
+    r"|withdrawn\s+by\s+(?:the\s+)?(?:seller|supplier)|subsequently\s+withdrawn"
     r"|earmarked|spoken\s+for|pre[-\s]?sold"
     # on hold / held
     r"|\bon\s+hold\b|held\s+for\s+(?:another|a\s+customer|a\s+buyer)|being\s+held"
@@ -85,7 +100,16 @@ PARTIAL_RE = re.compile(
     r"|\d[\d,]*\s+of\s+\d[\d,]*\s+" + _UNIT +
     r"\s+(?:reserved|sold|allocated|committed|available|free|remaining)"
     r"|balance\s+(?:of\s+)?\d[\d,]*\s+" + _UNIT + r"\s+(?:available|free|remaining)"
-    r"|limited\s+(?:availability|stock)",
+    r"|limited\s+(?:availability|stock)"
+    # part of the lot invoiced/sold to another buyer, the remainder free
+    # (HL1207 E03: "84 invoiced to another buyer; the other 16 are free to book").
+    r"|\d[\d,]*\s+invoiced\s+to\s+(?:another|a)\b"
+    r"|the\s+other\s+\d[\d,]*\s+(?:" + _UNIT + r"\s+)?(?:are\s+|is\s+)?free"
+    r"|\d[\d,]*\s+free\s+to\s+book"
+    # only the front N <unit> can be sold; the rest await another customer
+    # (FB1207 W04: "Only the front 7 cases can be sold; the rest are awaiting …").
+    r"|only\s+(?:the\s+)?(?:front\s+)?\d[\d,]*\s+" + _UNIT + r"\s+can\s+be\s+sold"
+    r"|(?:the\s+)?rest\s+(?:are\s+|is\s+)?awaiting",
     re.IGNORECASE,
 )
 
@@ -101,7 +125,13 @@ SUBJECT_TO_CONFIRMATION_RE = re.compile(
     r"|pending\s+confirmation)"
     r"|pending\s+stock\s+confirmation"
     r"|(?:please\s+)?(?:re[-\s]?)?confirm\s+(?:stock\s+)?availability"
-    r"|availability\s+on\s+request",
+    r"|availability\s+on\s+request"
+    # release conditional on another buyer declining — the whole lot is only
+    # a maybe (HL1207 E05: "pencilled in; release them only if the other buyer
+    # steps away"). Held pending confirmation, not a firm offer.
+    r"|release\s+(?:them\s+|it\s+)?only\s+if"
+    r"|only\s+if\s+(?:the\s+)?(?:other\s+)?buyer\s+(?:steps\s+away|declines|drops|passes)"
+    r"|pencilled\s+in",
     re.IGNORECASE,
 )
 
@@ -130,6 +160,20 @@ def classify_availability(text: Optional[str]) -> Optional[str]:
     return None
 
 
+# Looser free-figure patterns WITHOUT an adjacent unit (Samuel 2026-12-09):
+#   "the other 16 are free to book"  ·  "16 free to book"  ·  "16 of 100 free"
+# Used only to enrich the PARTIAL review note / surface the free count — never to
+# auto-retain in active comparison (that still needs a stated unit, below).
+_AVAIL_FREE_LOOSE_RE = re.compile(
+    r"the\s+other\s+(\d[\d,]*)\s+(?:" + _UNIT + r"\s+)?(?:are\s+|is\s+)?free"
+    r"|(\d[\d,]*)\s+free\s+to\s+book"
+    r"|only\s+(?:the\s+)?(?:front\s+)?(\d[\d,]*)\s+" + _UNIT + r"\s+can\s+be\s+sold"
+    r"|(\d[\d,]*)\s+of\s+\d[\d,]*\s+(?:" + _UNIT + r"\s+)?(?:are\s+|is\s+)?"
+    r"(?:free|available|remaining)",
+    re.IGNORECASE,
+)
+
+
 def available_quantity_from_text(text: Optional[str]) -> Optional[int]:
     """The explicitly-stated free/available count on a partial line, else None.
     Used to enrich the review note, and (Samuel 2026-12-08) — when the count is
@@ -138,12 +182,21 @@ def available_quantity_from_text(text: Optional[str]) -> Optional[int]:
     if not text:
         return None
     m = _AVAIL_QTY_RE.search(text)
-    if not m:
-        return None
-    try:
-        return int(m.group(1).replace(",", ""))
-    except (TypeError, ValueError):
-        return None
+    if m:
+        try:
+            return int(m.group(1).replace(",", ""))
+        except (TypeError, ValueError):
+            return None
+    # Looser, unit-less phrasings (the other N free / N free to book / N of M free).
+    m = _AVAIL_FREE_LOOSE_RE.search(text)
+    if m:
+        for g in m.groups():
+            if g:
+                try:
+                    return int(g.replace(",", ""))
+                except (TypeError, ValueError):
+                    return None
+    return None
 
 
 # Same as _AVAIL_QTY_RE but captures the UNIT, so a retained partial quantity
@@ -159,6 +212,15 @@ _AVAIL_QTY_UNIT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# "Only the front 7 cases can be sold" — a unit-bearing SELLABLE figure (the free
+# part of a partial lot, FB1207 W04 2026-12-09). Same (count, unit) contract.
+_AVAIL_SELLABLE_UNIT_RE = re.compile(
+    r"only\s+(?:the\s+)?(?:front\s+)?(\d[\d,]*)\s+"
+    r"(cases?|cs|bottles?|btls?|units?|pcs|pieces?|bars?|sets?|cartons?)"
+    r"\s+can\s+be\s+sold",
+    re.IGNORECASE,
+)
+
 
 def available_quantity_and_field(text: Optional[str]):
     """(count:int, field:str, unit:str) for an EXPLICIT, UNIT-BEARING free figure
@@ -170,7 +232,7 @@ def available_quantity_and_field(text: Optional[str]):
     returns None and stays review-gated."""
     if not text:
         return None
-    m = _AVAIL_QTY_UNIT_RE.search(text)
+    m = _AVAIL_QTY_UNIT_RE.search(text) or _AVAIL_SELLABLE_UNIT_RE.search(text)
     if not m:
         return None
     try:

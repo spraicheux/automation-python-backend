@@ -2091,9 +2091,23 @@ def extract_structured_products(file_path: str,
                         (prod.get("commercial_conditions") + " | " + _pnote)
                         if prod.get("commercial_conditions") else _pnote)
                 else:
+                    # No clean unit-bearing figure, but the source may still state
+                    # the free count without an adjacent unit ("the other 16 are
+                    # free to book", HL1207 E03). Surface that count in the row's
+                    # existing quantity field so the buyer never sees the gross lot
+                    # (100) where only part (16) is free — flagged for confirmation
+                    # because the unit was implicit.
                     _pa = _avail.available_quantity_from_text(row_text)
+                    if _pa is not None:
+                        for _qk in ("quantity_case", "quantity_bottles",
+                                    "quantity_pallets", "quantity_ftl"):
+                            if prod.get(_qk) is not None:
+                                prod[_qk] = float(_pa)
+                                break
+                        else:
+                            prod["quantity_case"] = float(_pa)
                     _flag("partial availability — only part of the lot is free; "
-                          + (f"source states {_pa} available — " if _pa else "")
+                          + (f"source states {_pa} free — " if _pa else "")
                           + "confirm the available quantity before ordering")
             elif _avail.SUBJECT_TO_CONFIRMATION_RE.search(row_text):
                 # Availability genuinely not yet firm for this line — keep price
