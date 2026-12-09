@@ -1014,11 +1014,13 @@ _BASIS_UNSTATED_RE = re.compile(
 # and the self-check (field_check.check_source_fidelity) so the two never drift.
 _BASIS_UNIT = (r"(?:cases?|cs|bottles?|btls?|bot|units?|pieces?|pcs?|pc|cans?|"
                r"kegs?|sets?|candles?|bars?|sachets?|jars?|tins?|tubs?|tubes?|"
-               r"pouches?|sticks?|packs?|six-?packs?|litres?|liters?|ltr|l)")
+               r"pouches?|sticks?|packs?|six-?packs?|testers?|litres?|liters?|ltr|l)")
 _BASIS_STATED_RE = re.compile(
     # an optional modifier word allows "per gift set" / "per loose bottle"
     r"\bper\s+(?:\w+\s+)?" + _BASIS_UNIT + r"\b"   # per case / per bottle / per gift set
-    r"|/\s*" + _BASIS_UNIT + r"\b"        # /case  /cs  /btl  /can  /keg
+    # /case  /cs  /btl  /can  /keg  /tester  — and "/shipping case" (a modifier
+    # word before the unit, Samuel 2026-12-09 FB1207 W08 "EUR 13.20/shipping case")
+    r"|/\s*(?:\w+\s+)?" + _BASIS_UNIT + r"\b"
     r"|\bthe\s+" + _BASIS_UNIT + r"\b"    # "the case" (Northbank "EUR 9,36 the case")
     r"|\ba\s+" + _BASIS_UNIT + r"\b"      # "a case" (Southglass "EUR 9.12 a case")
     r"|\beach\b|\bapiece\b|\bp\s*/?\s*c\b",
@@ -1087,7 +1089,8 @@ def _quoted_from_source(ln: str, o: Dict[str, Any]) -> tuple:
 _BASIS_CLAUSE_RE = re.compile(
     r"(?:USD|EUR|GBP|CHF|HKD|SGD|CAD|AUD|\$|€|£|net|figure|price|amount|quote|rate|"
     r"quotation|desk\s+quote)\s*(?:is\s+)?(?:[\w.,$€£]+\s+){0,3}?(?:per|/)\s*"
-    r"(?:case|bottle|btl|unit|piece|pc|candle|set|keg|six-?pack|carton)",
+    r"(?:\w+\s+)?"  # optional modifier: "per shipping case" / "/shipping case"
+    r"(?:case|bottle|btl|unit|piece|pc|candle|set|keg|six-?pack|carton|tester)",
     re.IGNORECASE)
 
 

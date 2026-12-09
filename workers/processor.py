@@ -2599,7 +2599,20 @@ def _extract_commercial_conditions(text: str, anchor: Optional[datetime]):
     # Validity — captured verbatim, then resolved when possible.
     mv = re.search(r'valid(?:ity)?\s+(?:is\s+)?(?:till|until|thru|through|up to)\s+'
                    r'([^\.,;\n]+)', t, re.IGNORECASE)
-    if mv:
+    # A "Valid until" COLUMN HEADER in a serialised spreadsheet sits right before
+    # the first data row, so this regex can capture a whole product row as the
+    # "validity value" ("… until E01 Kestrel Wharf Dry Gin 70cl … 108 per case" on
+    # every HL1207 row — Samuel 2026-12-09 R3). A real validity is a date or a
+    # short relative term and never carries product-row signals (a volume, an
+    # incoterm, a per-unit price, a "cases free" count); reject such a capture so
+    # the bogus clause never lands on the row.
+    _validity_is_product_row = mv and re.search(
+        r'\b\d+\s*(?:cl|ml|l)\b'
+        r'|\bper\s+(?:case|bottle|unit|can|tester)\b'
+        r'|\bcases?\s+(?:physically\s+)?free\b'
+        r'|\b(?:EXW|DAP|DDP|FCA|CIF|FOB|CIP|CPT)\b',
+        mv.group(1), re.IGNORECASE)
+    if mv and not _validity_is_product_row:
         raw_validity = mv.group(1).strip()
         found.append(f"Validity: valid until {raw_validity}")
         # Resolve the DATE, not the qualifier. "30 November 2026 unless stated

@@ -2185,6 +2185,28 @@ def extract_structured_products(file_path: str,
                                     f"{int(float(_uc))}")
                     except (TypeError, ValueError, ZeroDivisionError):
                         pass
+            # (c5) An explicit per-bottle price in the row text that CONFLICTS with
+            #      the per-case price, even when the row's own per-bottle was
+            #      derived consistently (HL1207 E10: "EUR 180/case … Sheet shows EUR
+            #      26/bottle on the same quote"; 180/6 = 30 ≠ 26). The two figures
+            #      cannot both be right — surface both and hold for review. A
+            #      consistent "(€24/bottle)" restatement never fires (30≠26 only).
+            if _pc and _uc and float(_uc) > 1 and "two quotations" not in str(prod.get("commercial_conditions") or "").lower():
+                _mpb5 = re.search(
+                    r"(?:EUR|USD|GBP|CHF|HKD|SGD|€|\$|£)\s*(\d[\d.,]*)\s*(?:/|per)\s*bottle",
+                    row_text, re.IGNORECASE)
+                if _mpb5:
+                    try:
+                        _stb5 = float(_mpb5.group(1).replace(",", "."))
+                        _impl5 = float(_pc) / float(_uc)
+                        if abs(_impl5 - _stb5) > max(0.02, _impl5 * 0.02):
+                            _cur5 = prod.get("currency") or ""
+                            _flag(f"prices conflict: {(_cur5 + ' ') if _cur5 else ''}"
+                                  f"{float(_pc):g}/case (= {_impl5:g}/bottle) vs stated "
+                                  f"{_stb5:g}/bottle — confirm which applies; excluded "
+                                  f"from comparison pending review")
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        pass
             # (c2) Price basis UNCONFIRMED: the source states an amount but says it
             #      does not identify the pricing unit (Ashmere A06 Slate "GBP 72 …
             #      Packing is descriptive only. The quotation does not identify its
