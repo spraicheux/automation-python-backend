@@ -100,3 +100,37 @@ def test_explicit_marker_still_wins():
 ])
 def test_supplier_not_overreached(body, subject):
     assert detect_supplier_from_text(body, subject) is None
+
+
+# ── Reader parity: the structured reader must read the Condition column so the
+#    same product shares a Best Prices peer with the WhatsApp reader (retail_state
+#    + the partial free quantity), HL1207 E03/E07 (2026-12-09). ────────────────
+def test_structured_reader_condition_and_partial(tmp_path):
+    openpyxl = pytest.importorskip("openpyxl")
+    from core.xlsx_structured import extract_structured_products
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Spirits"
+    ws.append(["Ref", "Product", "Pack", "Condition", "Delivery",
+               "Stock / availability", "Offer price EUR", "Price basis", "Valid until"])
+    ws.append(["E01", "Kestrel Wharf Dry Gin 70cl 43%", "6 bottles per case",
+               "Retail sealed", "EXW Rotterdam", "40 cases physically free",
+               "108", "per case", ""])
+    ws.append(["E03", "Bay Lantern Malt 70cl 46%", "6 bottles per case",
+               "Retail sealed", "EXW Rotterdam",
+               "100 cases on the floor; 84 invoiced to another buyer; the other 16 are free to book",
+               "144", "per case", ""])
+    ws.append(["E07", "Kestrel Wharf Dry Gin 70cl 43%", "Individual bottles",
+               "Tester, no retail box", "EXW Rotterdam", "18 tester bottles available",
+               "9", "per bottle", ""])
+    p = tmp_path / "HL.xlsx"
+    wb.save(p)
+    rows = extract_structured_products(str(p)) or []
+    by = {r.get("product_name", ""): r for r in rows}
+    gin = next(r for r in rows if r["product_name"].startswith("Kestrel") and r.get("retail_state") == "retail")
+    assert gin["retail_state"] == "retail"            # canonical, matches text path
+    tester = next(r for r in rows if r.get("retail_state") == "tester")
+    assert "Kestrel" in tester["product_name"]
+    bay = next(r for r in rows if r["product_name"].startswith("Bay Lantern"))
+    assert bay["retail_state"] == "retail"
+    assert bay.get("quantity_case") == 16.0           # 16 free, not the gross 100

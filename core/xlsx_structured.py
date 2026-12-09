@@ -177,6 +177,12 @@ _FIELD_SYNONYMS: Dict[str, str] = {
     # (Tester / Sample / Clean EU / CLN), not a product category — routed in the
     # row loop; real category words still fall through to category.
     "category": "_category", "type": "_type_state", "state": "_type_state",
+    # "Condition" column carries the retail/customs state ("Retail sealed",
+    # "Tester, no retail box") — route it like Type/State so retail_state is
+    # set on the structured reader too (Samuel 2026-12-09 HL1207: the Excel
+    # path left retail_state empty while the WhatsApp path set "retail", so the
+    # same gin never shared a Best Prices peer group).
+    "condition": "_type_state", "conditions": "_type_state",
     "notes": "notes", "note": "notes", "comment": "notes", "comments": "notes",
     "remarks": "notes",
     "supplier reference": "supplier_reference", "supplier ref": "supplier_reference",
@@ -1346,6 +1352,11 @@ def extract_structured_products(file_path: str,
                             prod.setdefault("retail_state", "sample")
                         elif "miniature" in lv:
                             prod.setdefault("retail_state", "miniature")
+                        elif "retail" in lv:
+                            # Canonical "retail" (NOT "retail sealed") so the peer
+                            # key matches the text reader's retail_state="retail"
+                            # for the same product (Samuel 2026-12-09).
+                            prod.setdefault("retail_state", "retail")
                         else:
                             prod.setdefault("retail_state", lv)
                     else:
@@ -2091,12 +2102,14 @@ def extract_structured_products(file_path: str,
                         (prod.get("commercial_conditions") + " | " + _pnote)
                         if prod.get("commercial_conditions") else _pnote)
                 else:
-                    # No clean unit-bearing figure, but the source may still state
-                    # the free count without an adjacent unit ("the other 16 are
-                    # free to book", HL1207 E03). Surface that count in the row's
-                    # existing quantity field so the buyer never sees the gross lot
-                    # (100) where only part (16) is free — flagged for confirmation
-                    # because the unit was implicit.
+                    # No adjacent unit, but the source may still state the free
+                    # COUNT explicitly ("the other 16 are free to book", HL1207
+                    # E03). In a structured sheet the row's own quantity unit is
+                    # unambiguous, so retain that free count as the available
+                    # quantity in ACTIVE comparison — the buyer never sees the
+                    # gross lot (100) where only part (16) is bookable. A partial
+                    # with NO clear free figure ("partially reserved") stays
+                    # review-gated.
                     _pa = _avail.available_quantity_from_text(row_text)
                     if _pa is not None:
                         for _qk in ("quantity_case", "quantity_bottles",
@@ -2106,9 +2119,15 @@ def extract_structured_products(file_path: str,
                                 break
                         else:
                             prod["quantity_case"] = float(_pa)
-                    _flag("partial availability — only part of the lot is free; "
-                          + (f"source states {_pa} free — " if _pa else "")
-                          + "confirm the available quantity before ordering")
+                        _pnote = (f"partial lot — {_pa} free to book; the remainder is "
+                                  "committed/invoiced to another buyer; retained as the "
+                                  "available quantity")
+                        prod["commercial_conditions"] = (
+                            (prod.get("commercial_conditions") + " | " + _pnote)
+                            if prod.get("commercial_conditions") else _pnote)
+                    else:
+                        _flag("partial availability — only part of the lot is free; "
+                              "confirm the available quantity before ordering")
             elif _avail.SUBJECT_TO_CONFIRMATION_RE.search(row_text):
                 # Availability genuinely not yet firm for this line — keep price
                 # and quantity, flag for review, hold out of active comparison
