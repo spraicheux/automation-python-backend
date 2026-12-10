@@ -86,6 +86,14 @@ UNAVAILABLE_RE = re.compile(
     # sold out
     r"|sold\s*out|all\s+sold\b|all\s+\d[\d,]*\s+" + _UNIT + r"\s+sold"
     r"|out\s+of\s+stock|no\s+longer\s+available|discontinued"
+    # "now sold" / "the remaining|rest|last … (are/have) (now) sold" / "all
+    # gone|taken" (Samuel 2026-12-10 FB1207 follow-up: "The remaining 30 cases
+    # are now sold."). Anchored so a price phrasing ("sold at EUR 17") and a
+    # historical aside ("500 cases sold last month, 30 available now") don't fire.
+    r"|\bnow\s+sold\b"
+    r"|(?:remaining|rest|others?|balance|last|final)\b[^.\n]{0,30}?\b(?:are|is|have|has|been)\b[^.\n]{0,12}?\bsold\b(?!\s+(?:at|for|@|to\s+you))"
+    r"|all\s+(?:now\s+)?(?:gone|taken|been\s+sold)\b"
+    r"|(?:these|they|the\s+lot|that\s+lot|the\s+rest)\s+(?:are|is|have|has)\s+(?:all\s+|now\s+)?(?:gone|sold|taken)\b"
     # closed parcel / accounts-only placeholder
     r"|closed\s+parcel|parcel\s+closed|closed\b[^.]*\bno\s+balance|\bno\s+balance\b"
     r"|retained\s+for\s+accounts|for\s+accounts\s+only",

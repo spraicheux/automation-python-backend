@@ -3447,6 +3447,103 @@ def _heartbeat(job_id: str, phase=None) -> None:
         pass
 
 
+def _snip(text: str, n: int = 90) -> str:
+    t = " ".join(str(text or "").split())
+    return t if len(t) <= n else t[:n - 1] + "…"
+
+
+def _apply_cross_message_stock_update(payload, job_id: str) -> dict:
+    """Samuel 2026-12-10 — a later message can change what is buyable WITHOUT a
+    price ("The remaining 30 cases are now sold."). Such a message yields no
+    offer, so on its own the earlier offer would stay live. Link it back to the
+    supplier's most recent active offer(s): a confident single match is excluded
+    as sold; anything less certain is held for review and its price WITHHELD
+    until availability is confirmed. Returns {is_update, decision, summary, uids}.
+    """
+    from core.stock_update import (is_stock_down_update, product_hint,
+                                    decide_match, CONFIDENT, UNCERTAIN, NONE)
+    text = getattr(payload, "text_body", None)
+    # Only a text-only message is a stock-update note; an attachment is a document.
+    if not text or getattr(payload, "attachments", None) or not is_stock_down_update(text):
+        return {"is_update": False}
+
+    supplier = (getattr(payload, "supplier_name", None) or "").strip()
+    if not supplier:
+        try:
+            supplier = (_resolve_supplier_name(None, payload) or "").strip()
+        except Exception:
+            supplier = ""
+
+    from core.database import SessionLocal
+    from models.offer_item import OfferItemDB
+    from core.event_writer import _parse_valid_until
+    hint = product_hint(text)
+    now = datetime.utcnow()
+
+    with SessionLocal() as db:
+        if not supplier or supplier.lower() in ("not found", "unknown"):
+            return {"is_update": True, "decision": NONE, "uids": [],
+                    "summary": ("stock update received but the supplier could not be "
+                                f"resolved — held for review: '{_snip(text)}'")}
+        rows = (db.query(OfferItemDB)
+                  .filter(OfferItemDB.supplier_name.ilike(supplier),
+                          OfferItemDB.price_per_unit.isnot(None),
+                          OfferItemDB.superseded_by_uid.is_(None))
+                  .all())
+
+        def _active(r):
+            if getattr(r, "needs_manual_review", False):
+                return False
+            vu = _parse_valid_until(getattr(r, "valid_until", None))
+            if vu is not None and vu < now:
+                return False
+            return True
+
+        active = [r for r in rows if _active(r)]
+        cands = [{"uid": r.uid, "brand": r.brand, "product_name": r.product_name,
+                  "quantity_case": r.quantity_case, "quantity_bottles": r.quantity_bottles}
+                 for r in active]
+        decision, matched = decide_match(hint, cands)
+        muids = {m["uid"] for m in matched}
+        by_uid = {r.uid: r for r in active}
+
+        changed = []
+        for uid in muids:
+            r = by_uid.get(uid)
+            if r is None:
+                continue
+            try:
+                flags = json.loads(r.error_flags) if r.error_flags else []
+            except Exception:
+                flags = []
+            if decision == CONFIDENT:
+                note = (f"stock update (no price/ref): '{_snip(text)}' — matched to this "
+                        "offer; reported sold, excluded from active comparisons "
+                        "(price retained for reference)")
+                r.quantity_case = None
+                r.quantity_bottles = None
+            else:
+                note = (f"possible stock update (no price/ref): '{_snip(text)}' — could not "
+                        "be matched with certainty; held for review and price withheld "
+                        "until availability is confirmed")
+            if note not in flags:
+                flags.append(note)
+            r.error_flags = json.dumps(flags)
+            r.needs_manual_review = True
+            changed.append(uid)
+
+        if changed:
+            db.commit()
+            verb = ("excluded as sold" if decision == CONFIDENT
+                    else "held for review (price withheld)")
+            return {"is_update": True, "decision": decision, "uids": changed,
+                    "summary": (f"stock update from {supplier}: {len(changed)} offer(s) "
+                                f"{verb}. Update: '{_snip(text)}'")}
+        return {"is_update": True, "decision": NONE, "uids": [],
+                "summary": (f"stock update from {supplier} did not match any active offer "
+                            f"— held for review: '{_snip(text)}'")}
+
+
 async def process_offer(payload, job_id: str):
     try:
         uid = str(uuid.uuid4())
@@ -4720,20 +4817,35 @@ async def process_offer(payload, job_id: str):
                               or "Buy inquiry (RFQ) — no sell-side offer")
                 logger.info(f"Job {job_id} is a buy inquiry/RFQ — recorded as request")
             elif len(offers) == 0:
-                _why = []
-                if _skipped_signatures:
-                    _why.append("only signature/decorative image(s): "
-                                + ", ".join(_skipped_signatures))
-                if _empty_attachments:
-                    _why.append("unreadable/empty attachment(s): "
-                                + ", ".join(_empty_attachments))
-                if not _why:
-                    _why.append("no offer content could be extracted from the "
-                                "message body or attachments")
-                logger.warning(f"Job {job_id} produced 0 offers — flagged: "
-                               + "; ".join(_why))
-                update_intake(job_id, status="no_offer_content", products=0,
-                              error="No offer extracted — " + "; ".join(_why))
+                # Cross-message stock update? ("The remaining 30 cases are now
+                # sold." — no price, no reference). Link it to the supplier's
+                # active offer(s) and withhold/exclude rather than leave the old
+                # price live (Samuel 2026-12-10).
+                _su = {"is_update": False}
+                try:
+                    _su = _apply_cross_message_stock_update(payload, job_id)
+                except Exception as _sue:
+                    logger.warning(f"cross-message stock update failed for {job_id}: {_sue}")
+                    _su = {"is_update": False}
+                if _su.get("is_update"):
+                    logger.info(f"Job {job_id} is a stock update: {_su.get('summary')}")
+                    update_intake(job_id, status="stock_update", products=0,
+                                  error=_su.get("summary"))
+                else:
+                    _why = []
+                    if _skipped_signatures:
+                        _why.append("only signature/decorative image(s): "
+                                    + ", ".join(_skipped_signatures))
+                    if _empty_attachments:
+                        _why.append("unreadable/empty attachment(s): "
+                                    + ", ".join(_empty_attachments))
+                    if not _why:
+                        _why.append("no offer content could be extracted from the "
+                                    "message body or attachments")
+                    logger.warning(f"Job {job_id} produced 0 offers — flagged: "
+                                   + "; ".join(_why))
+                    update_intake(job_id, status="no_offer_content", products=0,
+                                  error="No offer extracted — " + "; ".join(_why))
             else:
                 update_intake(job_id, status="done", products=len(offers))
         except Exception as _ie:
