@@ -108,3 +108,22 @@ def test_r4_source_ref_count():
     assert "W09" in refs and len(refs) == 6
     # a plain correction note carries no refs → no false completeness flag
     assert _source_ref_tokens("Correction to FB1207 W01 only. Replace its price.") == []
+
+
+# ── Point 2 (2026-12-10): ref-LESS completeness — count priced offer lines in a
+#    WhatsApp message that carries NO W01/E01 references, so a dropped PRICED line
+#    is still detectable. ───────────────────────────────────────────────────────
+def test_refless_completeness_counts_priced_lines():
+    from core.completeness import estimate_text_source_rows
+    # A realistic WhatsApp offer with NO numbered references, three priced lines.
+    msg = ("Hi, this week from the floor:\n"
+           "Grey Goose 70cl, 40 cases, EUR 112/case EXW Rotterdam.\n"
+           "Bombay 70cl, 24 cases at 96 per case.\n"
+           "Tanqueray 1L, 18 cases, € 150/case.\n"
+           "Let me know, thanks.")
+    est = estimate_text_source_rows(msg)
+    assert est["count"] == 3                       # three priced lines, no refs
+    assert est["confidence"] in ("medium", "high")
+    # A chit-chat line with no price is not counted as an offer line.
+    thin = estimate_text_source_rows("Hi, do you have any gin this week? call me on 0470...")
+    assert thin["count"] == 0 or thin["confidence"] == "low"

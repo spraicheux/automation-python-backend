@@ -3044,7 +3044,32 @@ def _refresh_selfcheck(job_id: str, source_text: str) -> None:
                              f"dropped before relying on this import"),
                 }
                 result["ref_completeness"] = ref_gap
-            any_issue = missed or phantom or field_issues or src_fid or ref_gap
+            # Reference-FREE completeness (Samuel 2026-12-10, point 2): most real
+            # offers — WhatsApp especially — carry NO W01/E01 references, so the
+            # self-check also estimates the expected line count from the message's
+            # own price mentions (core.completeness.estimate_text_source_rows) and
+            # flags when fewer lines were imported. This catches a dropped PRICED
+            # line with no reference at all; it is carried through reconcile here so
+            # a green check reflects it (the ingest-time estimate alone was being
+            # overwritten by this refresh). The one case it cannot see is a line
+            # with NEITHER a price NOR a reference.
+            price_gap = None
+            try:
+                from core.completeness import estimate_text_source_rows
+                _est = estimate_text_source_rows(source_text)
+                _est_n = _est.get("count") or 0
+                if _est.get("confidence") in ("high", "medium") and _est_n > len(stored):
+                    price_gap = {
+                        "estimated_lines": _est_n, "imported": len(stored),
+                        "method": _est.get("method"),
+                        "note": (f"the message appears to contain ~{_est_n} priced "
+                                 f"offer lines but {len(stored)} were imported — "
+                                 f"verify none were dropped"),
+                    }
+                    result["line_completeness"] = price_gap
+            except Exception:
+                price_gap = None
+            any_issue = missed or phantom or field_issues or src_fid or ref_gap or price_gap
             # Reader-agnostic ENFORCEMENT: flag every row the validation cannot
             # confirm and keep it out of Best Prices / history / alerts, not just
             # in the banner (Samuel 2026-11-25). orm_rows ↔ stored are aligned.
@@ -3064,8 +3089,9 @@ def _refresh_selfcheck(job_id: str, source_text: str) -> None:
                 if source_text:
                     sf.imported_row_count = len(stored)
                     sf.expected_row_count = max(len(stored) + len(missed),
-                                                ref_gap["source_refs"] if ref_gap else 0)
-                    sf.import_incomplete = bool(missed) or bool(ref_gap)
+                                                ref_gap["source_refs"] if ref_gap else 0,
+                                                price_gap["estimated_lines"] if price_gap else 0)
+                    sf.import_incomplete = bool(missed) or bool(ref_gap) or bool(price_gap)
                 db.commit()
             elif _enforced:
                 db.commit()

@@ -45,13 +45,20 @@ class TestSpacedVolumeSearch:
 
 class TestDerivedUnitPricePrecision:
     def _eur(self, ppc, ppu_llm, upc, fx=0.92):
+        from unittest.mock import patch
         from core.openai_client import clean_product_data
         from workers.processor import _normalize_currency_and_prices
         prod = {"product_name": "X", "brand": "X", "currency": "USD",
                 "fx_rate": fx, "price_per_case": ppc,
                 "price_per_unit": ppu_llm, "units_per_case": upc}
-        cleaned = clean_product_data(dict(prod))
-        after = _normalize_currency_and_prices(dict(cleaned))
+        # Pin the FX rate so this asserts derived-price PRECISION (one-step
+        # rounding), not the live ECB rate, which drifts day to day — the
+        # pipeline now fetches the live rate at normalise time (Samuel 2026-12-10
+        # point 3; the earlier hardcoded 0.92 made the tests fail on rate drift).
+        with patch("core.fx_rates.get_eur_rate",
+                   return_value=(fx, None, "test-fixed", False)):
+            cleaned = clean_product_data(dict(prod))
+            after = _normalize_currency_and_prices(dict(cleaned))
         return after["price_per_unit_eur"], after["price_per_case_eur"]
 
     def test_bacardi_limon(self):
