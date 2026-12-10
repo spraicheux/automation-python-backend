@@ -1476,18 +1476,27 @@ def reprocess_file(source_filename: str, apply: bool = False, db: Session = Depe
             "supplier_email": getattr(sf, "supplier_email", None),
             "sender_email": getattr(sf, "sender_email", None),
             "sender_name": getattr(sf, "sender_name", None)}
+    src_text = getattr(sf, "source_text", None)
     recv_vals = [r.date_received for r in rows if r.date_received]
     preserved = min(recv_vals).isoformat() if recv_vals else None
 
+    # Prefer the archived binary (Excel/PDF/image); fall back to the stored
+    # original message text for a text-only message (WhatsApp / email body) that
+    # has no binary blob. Either carries the original arrival date through.
     data, ctype, _fname = load_blob(filename=source_filename)
-    if not data:
-        return {"error": "no archived bytes for this file — cannot reprocess "
-                         "safely; obtain the original file instead",
+    if data:
+        mode = "attachment"
+    elif src_text:
+        mode = "text"
+    else:
+        return {"error": "no archived bytes and no stored message text — cannot "
+                         "reprocess safely; obtain the original file instead",
                 "source_filename": source_filename, "rows": len(rows)}
 
     info = {"source_filename": source_filename, "rows": len(rows),
-            "preserved_received_at": preserved, "archived_bytes": len(data),
-            **meta}
+            "preserved_received_at": preserved, "mode": mode,
+            "archived_bytes": len(data) if data else 0,
+            "text_len": len(src_text) if src_text else 0, **meta}
     if not apply:
         return {"applied": False, "would_reprocess": info}
 
@@ -1497,18 +1506,19 @@ def reprocess_file(source_filename: str, apply: bool = False, db: Session = Depe
         db.delete(sf)
     db.commit()
 
-    att = buffer_attachment(source_filename, ctype, data)
-    res = enqueue_offer(
-        source_channel=meta["source_channel"],
-        source_filename=source_filename,
-        supplier_name=meta["supplier_name"],
-        supplier_email=meta["supplier_email"],
-        sender_email=meta["sender_email"],
-        sender_name=meta["sender_name"],
-        attachments=[att],
-        check_content_hash=False,
-        received_at=preserved,
-    )
+    common = dict(source_channel=meta["source_channel"],
+                  source_filename=source_filename,
+                  supplier_name=meta["supplier_name"],
+                  supplier_email=meta["supplier_email"],
+                  sender_email=meta["sender_email"],
+                  sender_name=meta["sender_name"],
+                  check_content_hash=False,
+                  received_at=preserved)
+    if mode == "attachment":
+        res = enqueue_offer(attachments=[buffer_attachment(source_filename, ctype, data)],
+                            **common)
+    else:
+        res = enqueue_offer(text_body=src_text, attachments=[], **common)
     return {"applied": True, "reprocessed": info, "new_job_id": res.get("job_id")}
 
 
