@@ -186,6 +186,28 @@ def record_price_events(db: Session, lookback_days: int = 365,
                 delta_abs = cur_price - prev_price
                 delta_pct = (delta_abs / prev_price) * 100 if prev_price else None
 
+                # Content-idempotent across reprocess (Samuel 2026-12-10): the
+                # unique index is keyed on (peer, current_uid, previous_uid), so a
+                # re-imported offer — which carries a NEW uid — would otherwise add
+                # a SECOND copy of the same price move to the /api/events history.
+                # Skip when an equivalent event (same peer, type, both suppliers,
+                # both prices, both offer-dates) already exists, so reprocessing a
+                # file reproduces the same event rather than duplicating it.
+                already = (db.query(PriceEventDB.id)
+                             .filter(PriceEventDB.peer_group_id == k,
+                                     PriceEventDB.event_type == etype,
+                                     PriceEventDB.current_supplier == cur.supplier_name,
+                                     PriceEventDB.current_price_eur == cur_price,
+                                     PriceEventDB.current_offer_date == cur.offer_date,
+                                     PriceEventDB.previous_supplier == prev.supplier_name,
+                                     PriceEventDB.previous_price_eur == prev_price,
+                                     PriceEventDB.previous_offer_date == prev.offer_date)
+                             .first())
+                if already:
+                    if cur_price < best_prior.price_per_unit_eur - 0.001:
+                        best_prior = cur
+                    continue
+
                 snap = {
                     "members": [
                         {
