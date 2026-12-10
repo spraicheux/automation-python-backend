@@ -30,6 +30,7 @@ async def ingest(
     sender_name: Optional[str] = Form(None),
     subject: Optional[str] = Form(None),
     text_body: Optional[str] = Form(None),
+    received_at: Optional[str] = Form(None),
     files: Optional[List[UploadFile]] = File(None),
 ):
     content_type = request.headers.get("content-type", "")
@@ -57,6 +58,7 @@ async def ingest(
                 attachments=[a.dict() for a in (validated_payload.attachments or [])],
                 content_hash=validated_payload.content_hash,
                 check_content_hash=False,
+                received_at=validated_payload.received_at,
             )
         except DuplicateIngest as e:
             raise HTTPException(status_code=400, detail=e.detail)
@@ -93,6 +95,7 @@ async def ingest(
             attachments=attachments,
             content_hash=content_hash,
             check_content_hash=True,
+            received_at=received_at,
         )
     except DuplicateIngest as e:
         raise HTTPException(status_code=400, detail=e.detail)

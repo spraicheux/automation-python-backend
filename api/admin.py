@@ -1445,6 +1445,73 @@ def purge_by_filename(pattern: str, apply: bool = False, db: Session = Depends(g
     }
 
 
+@router.post("/admin/reprocess-file", dependencies=[Depends(_require_admin)])
+def reprocess_file(source_filename: str, apply: bool = False, db: Session = Depends(get_db)):
+    """Date-preserving reprocess of ONE file (Samuel 2026-12-11).
+
+    Re-runs the archived original through the current code WITHOUT resetting its
+    arrival date. Captures the file's original date_received, purges its rows,
+    and re-ingests the archived bytes with that received_at carried through, so
+    age/freshness are unchanged (the plain purge + /ingest path stamps today —
+    this does not). offer_date is re-derived deterministically from the source.
+
+    Refuses if no archived bytes exist (nothing to re-ingest safely — obtain the
+    original file instead). Dry-run by default; apply=true performs it.
+    """
+    from models.source_file import SourceFileDB
+    from core.raw_blob import load_blob
+    from core.ingest_service import enqueue_offer, buffer_attachment
+
+    rows = (db.query(OfferItemDB)
+              .filter(OfferItemDB.source_filename == source_filename).all())
+    if not rows:
+        return {"error": "no rows for that exact source_filename",
+                "source_filename": source_filename}
+    sf = (db.query(SourceFileDB)
+            .filter(SourceFileDB.source_filename == source_filename).first())
+    # Snapshot the metadata we need BEFORE any delete (the ORM objects go stale
+    # once purged/committed).
+    meta = {"source_channel": getattr(sf, "source_channel", None) or "email",
+            "supplier_name": getattr(sf, "supplier_name", None),
+            "supplier_email": getattr(sf, "supplier_email", None),
+            "sender_email": getattr(sf, "sender_email", None),
+            "sender_name": getattr(sf, "sender_name", None)}
+    recv_vals = [r.date_received for r in rows if r.date_received]
+    preserved = min(recv_vals).isoformat() if recv_vals else None
+
+    data, ctype, _fname = load_blob(filename=source_filename)
+    if not data:
+        return {"error": "no archived bytes for this file — cannot reprocess "
+                         "safely; obtain the original file instead",
+                "source_filename": source_filename, "rows": len(rows)}
+
+    info = {"source_filename": source_filename, "rows": len(rows),
+            "preserved_received_at": preserved, "archived_bytes": len(data),
+            **meta}
+    if not apply:
+        return {"applied": False, "would_reprocess": info}
+
+    for r in rows:
+        db.delete(r)
+    if sf:
+        db.delete(sf)
+    db.commit()
+
+    att = buffer_attachment(source_filename, ctype, data)
+    res = enqueue_offer(
+        source_channel=meta["source_channel"],
+        source_filename=source_filename,
+        supplier_name=meta["supplier_name"],
+        supplier_email=meta["supplier_email"],
+        sender_email=meta["sender_email"],
+        sender_name=meta["sender_name"],
+        attachments=[att],
+        check_content_hash=False,
+        received_at=preserved,
+    )
+    return {"applied": True, "reprocessed": info, "new_job_id": res.get("job_id")}
+
+
 @router.post("/admin/backfill-case-supplier", dependencies=[Depends(_require_admin)])
 def backfill_case_supplier(apply: bool = False, db: Session = Depends(get_db)):
     """

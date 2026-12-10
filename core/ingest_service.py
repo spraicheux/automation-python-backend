@@ -532,7 +532,8 @@ def enqueue_offer(*, source_channel: Optional[str] = None,
                   text_body: Optional[str] = None,
                   attachments: Optional[List[Dict[str, Any]]] = None,
                   content_hash: Optional[str] = None,
-                  check_content_hash: bool = True) -> Dict[str, Any]:
+                  check_content_hash: bool = True,
+                  received_at: Optional[str] = None) -> Dict[str, Any]:
     """Validate, dedup, and enqueue ONE offer for processing.
 
     Returns {"status":"accepted","job_id":..., "source_filename":...}.
@@ -594,7 +595,9 @@ def enqueue_offer(*, source_channel: Optional[str] = None,
         "content_hash": content_hash,
         # client §6 — stamp arrival ONCE so a reprocess keeps the original
         # receipt time (age must not restart when the saved payload is re-run).
-        "received_at": datetime.utcnow().isoformat(),
+        # An explicit received_at (date-preserving reprocess of a file whose
+        # saved payload has expired) is honoured; otherwise stamp now.
+        "received_at": received_at or datetime.utcnow().isoformat(),
     }
     # Fail fast on a malformed payload here, not deep inside the worker.
     IngestRequest(**payload_dict)
