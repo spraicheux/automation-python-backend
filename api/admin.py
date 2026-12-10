@@ -632,6 +632,7 @@ _PATCH_FIELD_KINDS = {
     "price_per_unit": "float", "price_per_case": "float",
     "price_per_unit_eur": "float", "price_per_case_eur": "float",
     "currency": "str", "fx_rate": "float", "fx_date": "str", "fx_source": "str",
+    "date_received": "datetime", "offer_date": "datetime",
     "incoterm": "str", "location": "str", "lead_time": "str",
     "commercial_conditions": "str", "error_flags": "flags",
     "needs_manual_review": "bool",
@@ -656,6 +657,15 @@ def _coerce_patch_value(kind: str, value):
         if not isinstance(value, list):
             raise ValueError("error_flags must be a list (or null)")
         return _json.dumps([str(v) for v in value])
+    if kind == "datetime":
+        from datetime import datetime as _dt
+        s = str(value).strip()
+        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+            try:
+                return _dt.strptime(s, fmt)
+            except ValueError:
+                pass
+        return _dt.fromisoformat(s)  # last resort; raises on a bad value
     return str(value)
 
 
