@@ -1445,6 +1445,36 @@ def purge_by_filename(pattern: str, apply: bool = False, db: Session = Depends(g
     }
 
 
+@router.post("/admin/akay-sync", dependencies=[Depends(_require_admin)])
+def akay_sync(apply: bool = False, include_alcohol: bool = False,
+              country: str = "IE", category: str = "",
+              start_page: int = 1, pages_per_call: int = 0,
+              page_size: int = 100, max_offers: int = 0):
+    """Pull the Akay Ireland MCP trade feed into offer_items (server-side).
+
+    Deterministic map, NO LLM, $0 AI cost. Rows are tagged source_channel="mcp",
+    supplier "Akay Ireland Ltd", source_filename "akay-mcp:<id>" — so the whole
+    integration deletes with purge-by-filename pattern "akay-mcp:%". Idempotent
+    (upsert by uid). Dry-run unless apply=true. include_alcohol=true sends the
+    trade/age gate for `country` (authorised operation).
+
+    Chunk a large load: call with category + pages_per_call (e.g. 10) and loop
+    passing start_page=<returned next_page> until "done" is true.
+    """
+    from core.akay_mcp import run_akay_sync
+    try:
+        return run_akay_sync(
+            apply=apply, include_alcohol=include_alcohol,
+            country=(country or None), category=(category or None),
+            start_page=max(1, start_page),
+            pages_per_call=(pages_per_call or None),
+            page_size=max(1, min(page_size, 200)),
+            max_offers=(max_offers or None),
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"akay sync failed: {e}")
+
+
 @router.post("/admin/reprocess-file", dependencies=[Depends(_require_admin)])
 def reprocess_file(source_filename: str, apply: bool = False, db: Session = Depends(get_db)):
     """Date-preserving reprocess of ONE file (Samuel 2026-12-11).

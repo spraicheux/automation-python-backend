@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from core.database import get_db
 from models.offer_item import OfferItemDB
 from models.source_file import SourceFileDB
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 
 logger = logging.getLogger(__name__)
@@ -95,16 +95,28 @@ async def ai_cost(month: str = "", files: int = 40):
     }
 
 
+def _not_integration(q):
+    """Exclude MCP integration containers (e.g. Akay) from the normal Source
+    Files view so genuine email/WhatsApp/manual files stay unchanged. The
+    integration data lives in its own dashboard section (/api/integrations)."""
+    return q.filter(or_(SourceFileDB.source_channel != "mcp",
+                        SourceFileDB.source_channel.is_(None)))
+
+
 @router.get("/sources")
 async def get_sources(
     skip: int = 0,
     limit: int = 50,
+    include_integrations: bool = False,
     db: Session = Depends(get_db),
 ):
-    total = db.query(SourceFileDB).count()
+    base = db.query(SourceFileDB)
+    if not include_integrations:
+        base = _not_integration(base)
+    total = base.count()
 
     sources = (
-        db.query(SourceFileDB)
+        base
         .order_by(SourceFileDB.created_at.desc())
         .offset(skip)
         .limit(limit)
@@ -145,3 +157,69 @@ async def get_sources(
         "limit": limit,
         "sources": result
     }
+
+
+@router.get("/integrations")
+async def get_integrations(db: Session = Depends(get_db)):
+    """Connected-integration summary for the dashboard's Integrations section.
+
+    Aggregates offers ingested over the MCP channel (currently Akay Ireland Ltd),
+    grouped by supplier, so each shows its source, offer count, category + currency
+    breakdown, firm vs review-flagged, and the exact delete pattern. Genuine
+    email/WhatsApp/manual data is never included here."""
+    base = db.query(OfferItemDB).filter(OfferItemDB.source_channel == "mcp")
+    total = base.count()
+    if not total:
+        return {"integrations": [], "total_offers": 0}
+
+    def _counts(col):
+        rows = (db.query(col, func.count(OfferItemDB.uid))
+                  .filter(OfferItemDB.source_channel == "mcp")
+                  .group_by(col).all())
+        return [{"label": (k or "—"), "count": c}
+                for k, c in sorted(rows, key=lambda x: -x[1])]
+
+    suppliers = (db.query(OfferItemDB.supplier_name, func.count(OfferItemDB.uid))
+                   .filter(OfferItemDB.source_channel == "mcp")
+                   .group_by(OfferItemDB.supplier_name).all())
+
+    integrations = []
+    for supplier, scount in suppliers:
+        sq = base.filter(OfferItemDB.supplier_name == supplier)
+        flagged = sq.filter(OfferItemDB.needs_manual_review.is_(True)).count()
+        first = (db.query(func.min(OfferItemDB.date_received))
+                   .filter(OfferItemDB.source_channel == "mcp",
+                           OfferItemDB.supplier_name == supplier).scalar())
+        last = (db.query(func.max(OfferItemDB.date_received))
+                  .filter(OfferItemDB.source_channel == "mcp",
+                          OfferItemDB.supplier_name == supplier).scalar())
+        cats = [{"label": (k or "—"), "count": c} for k, c in
+                (db.query(OfferItemDB.category, func.count(OfferItemDB.uid))
+                   .filter(OfferItemDB.source_channel == "mcp",
+                           OfferItemDB.supplier_name == supplier)
+                   .group_by(OfferItemDB.category).all())]
+        cats.sort(key=lambda x: -x["count"])
+        ccys = [{"label": (k or "—"), "count": c} for k, c in
+                (db.query(OfferItemDB.currency, func.count(OfferItemDB.uid))
+                   .filter(OfferItemDB.source_channel == "mcp",
+                           OfferItemDB.supplier_name == supplier)
+                   .group_by(OfferItemDB.currency).all())]
+        ccys.sort(key=lambda x: -x["count"])
+        integrations.append({
+            "name": supplier or "MCP integration",
+            "supplier": supplier,
+            "source_channel": "mcp",
+            "source": "mcp.akay.ie" if (supplier or "").lower().startswith("akay") else "mcp",
+            "protocol": "Model Context Protocol (read-only feed)",
+            "offers": scount,
+            "firm": scount - flagged,
+            "flagged": flagged,
+            "categories": cats,
+            "currencies": ccys,
+            "first_pull": first.isoformat() if first else None,
+            "last_pull": last.isoformat() if last else None,
+            "delete_pattern": "akay-mcp:%" if (supplier or "").lower().startswith("akay") else None,
+        })
+
+    integrations.sort(key=lambda x: -x["offers"])
+    return {"integrations": integrations, "total_offers": total}
