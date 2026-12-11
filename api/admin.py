@@ -1449,7 +1449,7 @@ def purge_by_filename(pattern: str, apply: bool = False, db: Session = Depends(g
 def akay_sync(apply: bool = False, include_alcohol: bool = False,
               country: str = "IE", category: str = "",
               start_page: int = 1, pages_per_call: int = 0,
-              page_size: int = 100, max_offers: int = 0):
+              page_size: int = 25, max_offers: int = 0):
     """Pull the Akay Ireland MCP trade feed into offer_items (server-side).
 
     Deterministic map, NO LLM, $0 AI cost. Rows are tagged source_channel="mcp",
@@ -1468,7 +1468,7 @@ def akay_sync(apply: bool = False, include_alcohol: bool = False,
             country=(country or None), category=(category or None),
             start_page=max(1, start_page),
             pages_per_call=(pages_per_call or None),
-            page_size=max(1, min(page_size, 200)),
+            page_size=max(1, min(page_size, 25)),
             max_offers=(max_offers or None),
         )
     except Exception as e:

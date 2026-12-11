@@ -157,13 +157,23 @@ class AkayMCPClient:
         return self._tool_payload(res) or {}
 
     # -- paged pull ---------------------------------------------------------
-    def search_offers(self, *, page: int = 1, page_size: int = 50,
-                      **filters) -> Dict[str, Any]:
-        args = {"page": page, "page_size": page_size}
-        args.update({k: v for k, v in filters.items() if v is not None})
-        return self._tool_payload(self.call_tool("search_offers", args)) or {}
+    MAX_PAGE_SIZE = 25  # Akay rejects page_size > 25 with a validation error
 
-    def iter_offers(self, *, page_size: int = 50, max_offers: Optional[int] = None,
+    def search_offers(self, *, page: int = 1, page_size: int = 25,
+                      **filters) -> Dict[str, Any]:
+        args = {"page": page, "page_size": min(max(1, page_size), self.MAX_PAGE_SIZE)}
+        args.update({k: v for k, v in filters.items() if v is not None})
+        payload = self._tool_payload(self.call_tool("search_offers", args))
+        if payload is None:
+            return {}
+        if not isinstance(payload, dict):
+            # Akay returned an error/notice as a text block (e.g. a validation
+            # message) rather than the structured result — surface it clearly
+            # instead of crashing on .get downstream.
+            raise AkayMCPError(f"search_offers error: {str(payload)[:200]}")
+        return payload
+
+    def iter_offers(self, *, page_size: int = 25, max_offers: Optional[int] = None,
                     **filters) -> Iterator[Dict[str, Any]]:
         """Yield raw offer dicts across all pages of a search."""
         page = 1
