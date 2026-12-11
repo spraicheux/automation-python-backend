@@ -477,7 +477,16 @@ def run_akay_sync(*, apply: bool = False, include_alcohol: bool = False,
             feed_date = payload.get("feed_published_at")
         results = _extract_results(payload)
         for o in results:
-            rows.append(map_akay_offer(o))
+            row = map_akay_offer(o)
+            # Akay carries the category in the search filter, not on each offer —
+            # stamp the human label (and backfill the slug) when syncing a category.
+            if category and not row.get("category"):
+                row["category"] = category
+                if not row.get("category_slug"):
+                    _slug = akay_category_slug(category, row.get("product_name"))
+                    if _slug:
+                        row["category_slug"] = _slug
+            rows.append(row)
         pages_seen += 1
         pages_total = payload.get("pages") or 0
         if not results or page >= pages_total:
