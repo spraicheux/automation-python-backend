@@ -404,6 +404,7 @@ async def get_records(
     category_slug: Optional[str] = Query(None, description="wines_spirits | perfumes | cosmetics"),
     custom_status: Optional[str] = Query(None, description="T1 | T2 | __none__ (no customs status)"),
     supplier: Optional[str] = Query(None, description="exact supplier_name"),
+    source_channel: Optional[str] = Query(None, description="mcp (integration offers only) | __direct__ (genuine email/WhatsApp/manual only)"),
     sort: Optional[str] = Query(None, description="offer_date_desc | offer_date_asc | price_per_unit_eur_asc | price_per_case_eur_asc | supplier_asc | created_at_desc"),
     db: Session = Depends(get_db),
 ):
@@ -537,6 +538,18 @@ async def get_records(
 
     if supplier:
         subquery = subquery.filter(OfferItemDB.supplier_name == supplier)
+
+    # Integration / source filter: "mcp" (or a specific channel) shows only
+    # connected-feed offers (e.g. Akay); "__direct__" shows only genuine
+    # emailed/WhatsApp/manual offers (excludes integrations). Lets the dashboard
+    # Integration dropdown isolate or hide integration data in the main view.
+    if source_channel:
+        sc = source_channel.strip()
+        if sc == "__direct__":
+            subquery = subquery.filter(or_(OfferItemDB.source_channel != "mcp",
+                                           OfferItemDB.source_channel.is_(None)))
+        else:
+            subquery = subquery.filter(OfferItemDB.source_channel == sc)
 
     subquery = subquery.subquery()
 

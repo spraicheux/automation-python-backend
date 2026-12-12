@@ -471,6 +471,10 @@
         <button type="button" class="cat-pill" data-slug="__none__" title="Offers outside the three trade categories (uncategorised at source)">Other <span class="cat-count" data-count-slug="__none__"></span></button>
       </div>
       <div class="filter-bar">
+        <select id="filter-integration" class="filter-select" title="Source: direct (emailed/WhatsApp) offers vs a connected supplier integration">
+          <option value="">All Sources</option>
+          <option value="__direct__">Direct offers only</option>
+        </select>
         <select id="filter-brand" class="filter-select"><option value="">All Brands</option></select>
         <select id="filter-category" class="filter-select" title="Free-form category label from source"><option value="">All Categories</option></select>
         <select id="filter-subcategory" class="filter-select"><option value="">All Sub-categories</option></select>
@@ -916,6 +920,7 @@
       customStatusFilter = document.getElementById('filter-custom-status').value;
       flagStateFilter = document.getElementById('filter-flag-state').value;
       ageDaysFilter = document.getElementById('filter-age').value;
+      filters.integration = document.getElementById('filter-integration').value;
       filters.brand = document.getElementById('filter-brand').value;
       filters.category = document.getElementById('filter-category').value;
       filters.sub_category = document.getElementById('filter-subcategory').value;
@@ -939,8 +944,9 @@
       renderOffersTable(filtered);
     });
     updateBenchmarkLabels();
-    ['filter-custom-status','filter-flag-state','filter-age','filter-brand','filter-category','filter-subcategory','filter-supplier','filter-bottle','filter-packaging','filter-incoterm','filter-location','filter-currency','filter-abv','filter-availability','sort-select']
+    ['filter-integration','filter-custom-status','filter-flag-state','filter-age','filter-brand','filter-category','filter-subcategory','filter-supplier','filter-bottle','filter-packaging','filter-incoterm','filter-location','filter-currency','filter-abv','filter-availability','sort-select']
       .forEach(id => document.getElementById(id).addEventListener('change', triggerFilters));
+    populateIntegrationFilter();
 
     // Top-strip category pills — the primary category filter across all
     // views. Sends `category_slug` to the API so a rename of the free-form
@@ -977,7 +983,7 @@
 
     document.getElementById('reset-filters-btn').addEventListener('click', () => {
       document.getElementById('global-search').value = '';
-      ['filter-custom-status','filter-flag-state','filter-age','filter-brand','filter-category','filter-subcategory','filter-supplier','filter-bottle','filter-packaging','filter-incoterm','filter-location','filter-currency','filter-abv','filter-availability']
+      ['filter-integration','filter-custom-status','filter-flag-state','filter-age','filter-brand','filter-category','filter-subcategory','filter-supplier','filter-bottle','filter-packaging','filter-incoterm','filter-location','filter-currency','filter-abv','filter-availability']
         .forEach(id => document.getElementById(id).value = '');
       globalSearchText = ''; customStatusFilter = ''; flagStateFilter = ''; ageDaysFilter = '';
       Object.keys(filters).forEach(k => filters[k] = '');
@@ -1064,6 +1070,23 @@
   }
 
   // ─── Integrations (supplier feeds pulled directly, e.g. Akay via MCP) ────────
+  async function populateIntegrationFilter() {
+    try {
+      const res = await fetch(`${API_BASE}/api/integrations`,
+        { headers: { 'Authorization': `Bearer ${currentToken}` } });
+      const data = await res.json();
+      const sel = document.getElementById('filter-integration');
+      if (!sel || !data.integrations) return;
+      [...sel.querySelectorAll('option[data-int]')].forEach(o => o.remove());
+      for (const it of data.integrations) {
+        const o = document.createElement('option');
+        o.value = 'mcp::' + it.supplier;
+        o.textContent = `${it.name} (${(it.offers || 0).toLocaleString()})`;
+        o.dataset.int = '1';
+        sel.appendChild(o);
+      }
+    } catch (e) {}
+  }
   function _intPill(items, max) {
     if (!items || !items.length) return '<span style="color:var(--text-dim);">—</span>';
     return items.slice(0, max || 8).map(c =>
@@ -1886,7 +1909,15 @@
       // dataset, not just the loaded page (client-side filtering a partial page
       // returned 0 when matching rows weren't in the first page).
       if (customStatusFilter) url += `&custom_status=${encodeURIComponent(customStatusFilter)}`;
-      if (filters.supplier) url += `&supplier=${encodeURIComponent(filters.supplier)}`;
+      // Integration / source filter (maps to the new source_channel param).
+      let effSupplier = filters.supplier;
+      if (filters.integration === '__direct__') {
+        url += `&source_channel=__direct__`;
+      } else if (filters.integration && filters.integration.indexOf('mcp::') === 0) {
+        url += `&source_channel=mcp`;
+        effSupplier = filters.integration.slice(5) || effSupplier;
+      }
+      if (effSupplier) url += `&supplier=${encodeURIComponent(effSupplier)}`;
       // Server-side sort so pagination returns globally-ordered rows
       // (Samuel 2026-10-28: "Oldest first" was only sorting the loaded 100
       //  rows locally). The server accepts the same key names the dropdown uses.
