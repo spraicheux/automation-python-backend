@@ -172,5 +172,12 @@ async def health():
 
 @app.get("/", include_in_schema=False)
 async def serve_dashboard():
-    return FileResponse("dashboard.html")
+    # No-cache so a new deploy of the single-page dashboard is picked up
+    # immediately — browsers were serving a stale dashboard.html after deploys,
+    # which hid newly-shipped UI (e.g. the Integrations tab / filter).
+    return FileResponse("dashboard.html", headers={
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    })
 
