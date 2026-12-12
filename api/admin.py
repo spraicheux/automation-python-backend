@@ -1448,6 +1448,8 @@ def purge_by_filename(pattern: str, apply: bool = False, db: Session = Depends(g
 @router.post("/admin/akay-sync", dependencies=[Depends(_require_admin)])
 def akay_sync(apply: bool = False, include_alcohol: bool = False,
               country: str = "IE", category: str = "",
+              brand: str = "", duty_status: str = "", incoterm: str = "",
+              location: str = "", currency: str = "",
               start_page: int = 1, pages_per_call: int = 0,
               page_size: int = 25, max_offers: int = 0):
     """Pull the Akay Ireland MCP trade feed into offer_items (server-side).
@@ -1462,6 +1464,17 @@ def akay_sync(apply: bool = False, include_alcohol: bool = False,
     passing start_page=<returned next_page> until "done" is true.
     """
     from core.akay_mcp import run_akay_sync
+    extra = {}
+    if brand:
+        extra["brand"] = brand
+    if duty_status:
+        extra["duty_status"] = duty_status
+    if incoterm:
+        extra["incoterm"] = incoterm
+    if location:
+        extra["location"] = location
+    if currency:
+        extra["currency"] = currency
     try:
         return run_akay_sync(
             apply=apply, include_alcohol=include_alcohol,
@@ -1470,9 +1483,24 @@ def akay_sync(apply: bool = False, include_alcohol: bool = False,
             pages_per_call=(pages_per_call or None),
             page_size=max(1, min(page_size, 25)),
             max_offers=(max_offers or None),
+            **extra,
         )
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"akay sync failed: {e}")
+
+
+@router.post("/admin/akay-harvest-brands", dependencies=[Depends(_require_admin)])
+def akay_harvest_brands(category: str, include_alcohol: bool = False,
+                        country: str = "IE"):
+    """Best-effort brand enumeration for one Akay category (for the faceted
+    crawl — each brand is then pulled fully since brands are ≤250)."""
+    from core.akay_mcp import harvest_category_brands
+    try:
+        brands = harvest_category_brands(
+            category, include_alcohol=include_alcohol, country=(country or None))
+        return {"category": category, "count": len(brands), "brands": brands}
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"akay harvest failed: {e}")
 
 
 @router.post("/admin/reprocess-file", dependencies=[Depends(_require_admin)])

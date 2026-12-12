@@ -451,6 +451,39 @@ def persist_akay_offers(rows: List[Dict[str, Any]], *, feed_date=None,
             "containers": len(containers)}
 
 
+def harvest_category_brands(category: str, *, include_alcohol: bool = False,
+                            country: Optional[str] = None) -> List[str]:
+    """Best-effort enumeration of the brands in a category.
+
+    Akay caps every query at 250 results and exposes no facet list, so we union
+    the brands seen across several reachable slices (base + duty + currency).
+    This surfaces far more brands than the base 250, though not provably all.
+    """
+    client = AkayMCPClient()
+    client.initialize()
+    if include_alcohol and country:
+        client.confirm_age_and_trade(country=country)
+    slices = [{}, {"duty_status": "T1"}, {"duty_status": "T2"},
+              {"currency": "EUR"}, {"currency": "USD"}, {"currency": "GBP"}]
+    brands = set()
+    for s in slices:
+        for p in range(1, 11):
+            try:
+                pay = client.search_offers(page=p, page_size=25, category=category, **s)
+            except AkayMCPError:
+                break
+            results = _extract_results(pay)
+            if not results:
+                break
+            for o in results:
+                b = o.get("brand")
+                if b:
+                    brands.add(b)
+            if p >= (pay.get("pages") or 0):
+                break
+    return sorted(brands)
+
+
 # ──────────────────────────── sync entry ──────────────────────────────────
 
 def run_akay_sync(*, apply: bool = False, include_alcohol: bool = False,
