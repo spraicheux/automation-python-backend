@@ -34,6 +34,25 @@ def _name(r: Dict[str, Any]) -> str:
     return n or "a row"
 
 
+import re as _re_alc
+_ALCO_CAT_RE = _re_alc.compile(
+    r"spirit|whisk|vodka|\bgin\b|\brum\b|tequila|cognac|brandy|liqueur|"
+    r"\bwine\b|champagne|aperitif|vermouth|amaro|bourbon|scotch",
+    _re_alc.IGNORECASE)
+
+
+def _is_alcoholic(r: Dict[str, Any]) -> bool:
+    """True when the row is a ≥15% ABV product or its category/sub-category names
+    a spirit/wine. Used by the per-bottle plausibility floor (check_source_fidelity
+    test I) — the excise/VAT floor only applies to alcohol, so a cheap non-alcoholic
+    unit (a mixer, a 120-pack PET) is never flagged by it."""
+    ap = r.get("alcohol_percent")
+    if isinstance(ap, (int, float)) and ap >= 15:
+        return True
+    cat = f"{r.get('category_slug') or ''} {r.get('sub_category') or ''}"
+    return bool(_ALCO_CAT_RE.search(cat))
+
+
 def check_field_accuracy(rows: List[Dict[str, Any]]) -> List[str]:
     """Return a list of human-readable field-consistency issues (empty = clean)."""
     issues: List[str] = []
@@ -307,6 +326,41 @@ def check_source_fidelity(rows: List[Dict[str, Any]],
                         issues.append(
                             f"{name}: stored {unit} quantity {float(qv):g} differs "
                             f"from the {src_n} stated at the start of the source line")
+
+        # (H) Self-declared ASSUMED price basis (reader-agnostic, Samuel 2026-12-14
+        # pt6). The extractor itself recorded that the basis was assumed, not read
+        # from the source ("price ambiguous — assumed per case"), yet such rows
+        # were left green on some files (Price_list_April, the WhatsApp drinks
+        # list) while identical rows on others (Pricelist_Alcodis_11) were flagged.
+        # A row whose OWN notes say the basis was assumed must always be reviewed,
+        # so it can never stand as a trusted best price. Reads the row's recorded
+        # error_flags, so it needs no source text and runs for every reader.
+        _ef = r.get("error_flags") or []
+        if any(isinstance(f, str) and "assumed per case" in f.lower() for f in _ef):
+            issues.append(
+                f"{name}: price basis was ASSUMED per case, not stated in the "
+                f"source — confirm the basis; not a trusted best price until confirmed")
+
+        # (I) Implausibly low per-BOTTLE price DERIVED from a case price (Samuel
+        # 2026-12-14 pt6: Malibu €1.47, Metaxa €0.72 from the ALCODIS April list).
+        # When a single price column is assumed per-case and divided by the pack,
+        # the per-bottle figure can fall below what EU excise duty alone costs — a
+        # near-certain sign the column was per-bottle, not per-case. A branded
+        # ≥500 ml alcoholic product cannot wholesale below ~€2.50/bottle. Flag such
+        # a DERIVED price for review and benchmark exclusion; the file-level basis
+        # override then re-derives it correctly in one step. Legitimate case→unit
+        # derivations (Bacardi, Valehaven: €X/6 → €8–30/btl) are untouched.
+        _ppu_eur = r.get("price_per_unit_eur")
+        _ml = r.get("unit_volume_ml")
+        _derived = any(isinstance(f, str)
+                       and "calculated from price_per_case" in f for f in _ef)
+        if (_derived and isinstance(_ppu_eur, (int, float)) and 0 < _ppu_eur < 2.5
+                and isinstance(_ml, (int, float)) and _ml >= 500
+                and _is_alcoholic(r)):
+            issues.append(
+                f"{name}: per-bottle price €{_ppu_eur:.2f} is implausibly low for a "
+                f"{_ml:g} ml spirit — derived from an unconfirmed case-price basis; "
+                f"verify the price column basis; not a trusted best price")
 
     # Emit one collapsed line per distinct marker reason: a single assumption
     # shared by every row (EPIC) becomes "12 rows: …", a one-off stays named.

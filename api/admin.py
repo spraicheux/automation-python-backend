@@ -503,6 +503,99 @@ def sync_review_flags(
             "sample": sample}
 
 
+@router.post("/admin/regate-review", dependencies=[Depends(_require_admin)])
+def regate_review(
+    source_file_id: str = "",
+    filename_pattern: str = "",
+    apply: bool = False,
+    db: Session = Depends(get_db),
+):
+    """Re-run the ASSUMED-BASIS review checks on already-stored rows (Samuel
+    2026-12-14 pt6), WITHOUT re-extraction — so no AI cost.
+
+    Unlike sync-review-flags (which classifies error_flags only, and treats
+    "price_per_unit calculated from …" as informational), this applies the two
+    assumed-price-basis checks that live in core.field_check.check_source_fidelity:
+      (H) a row whose own notes say the basis was "assumed per case"; and
+      (I) a per-bottle price DERIVED from a case price that comes out implausibly
+          low for a ≥500 ml alcoholic product (Malibu €1.47, Metaxa €0.72 — the
+          ALCODIS April column was almost certainly per bottle, not per case).
+    These rows were silently green; this flags them so they drop out of Best
+    Prices / benchmarks / alerts until the basis is confirmed (the file-level
+    override re-derives them correctly in one step).
+
+    ADDITIVE ONLY: it can set needs_manual_review=True, never clears it — so it
+    can never un-review a row another pass flagged. Dry-run unless apply=true.
+    Scope to ONE file via source_file_id (preferred) or filename_pattern (ILIKE).
+    """
+    import json as _json
+    from core.field_check import check_source_fidelity
+
+    if not source_file_id and (not filename_pattern or len(filename_pattern) < 3):
+        raise HTTPException(status_code=400,
+                            detail="give source_file_id or a filename_pattern (≥3 chars)")
+    q = db.query(OfferItemDB)
+    if source_file_id:
+        q = q.filter(OfferItemDB.source_file_id == source_file_id)
+    else:
+        q = q.filter(OfferItemDB.source_filename.ilike(filename_pattern))
+    rows = q.all()
+
+    touched = 0
+    sample = []
+    files = set()
+    for r in rows:
+        try:
+            flags = _json.loads(r.error_flags) if isinstance(r.error_flags, str) else (r.error_flags or [])
+            if not isinstance(flags, list):
+                flags = []
+        except Exception:
+            flags = []
+        d = {
+            "brand": r.brand, "product_name": r.product_name,
+            "price_per_unit": r.price_per_unit, "price_per_case": r.price_per_case,
+            "price_per_unit_eur": r.price_per_unit_eur,
+            "currency": r.currency, "commercial_conditions": r.commercial_conditions,
+            "units_per_case": r.units_per_case, "unit_volume_ml": r.unit_volume_ml,
+            "alcohol_percent": r.alcohol_percent,
+            "category_slug": getattr(r, "category_slug", None),
+            "sub_category": getattr(r, "sub_category", None),
+            "error_flags": flags,
+        }
+        try:
+            issues = check_source_fidelity([d], "")  # no source → own-field checks only
+        except Exception:
+            issues = []
+        # Only the two assumed-basis reasons this endpoint is responsible for.
+        reason = next((i for i in issues
+                       if "ASSUMED per case" in i or "implausibly low" in i), None)
+        if not reason:
+            continue
+        files.add(r.source_filename)
+        _msg = f"source-fidelity: {reason}"
+        changed = (_msg not in flags) or (not r.needs_manual_review)
+        if not changed:
+            continue
+        if apply:
+            if _msg not in flags:
+                flags.append(_msg)
+                r.error_flags = _json.dumps(flags)
+            r.needs_manual_review = True
+        touched += 1
+        if len(sample) < 10:
+            sample.append({"uid": r.uid, "brand": r.brand,
+                           "product_name": r.product_name,
+                           "price_per_unit_eur": r.price_per_unit_eur,
+                           "reason": reason})
+    if apply:
+        db.commit()
+    return {"applied": apply, "source_file_id": source_file_id or None,
+            "filename_pattern": filename_pattern or None,
+            "rows_examined": len(rows), "rows_flagged": touched,
+            "distinct_source_filenames": sorted(f for f in files if f),
+            "sample": sample}
+
+
 @router.post("/admin/fix-ean", dependencies=[Depends(_require_admin)])
 def fix_ean(
     old_ean: str,
