@@ -693,49 +693,44 @@ def file_override(
         except Exception:
             flags = []
         changed = False
+        # Compute PROJECTED values into locals first, so the dry-run preview shows
+        # the real outcome (never mutate the ORM unless apply=true).
+        p_supplier = r.supplier_name
+        p_ppu, p_ppc = r.price_per_unit, r.price_per_case
+        p_cur = r.currency
+        p_ppu_eur, p_ppc_eur = r.price_per_unit_eur, r.price_per_case_eur
+        p_fx_rate = getattr(r, "fx_rate", None)
+        p_fx_source = getattr(r, "fx_source", None)
+        p_fx_date = getattr(r, "fx_date", None)
 
         if set_supplier and r.supplier_name != set_supplier:
-            if apply:
-                r.supplier_name = set_supplier
+            p_supplier = set_supplier
             changed = True
 
         # Basis re-derivation (only rows whose basis was assumed/derived).
         if set_basis:
             _derived = any(isinstance(f, str) and ("calculated from price_per_case" in f
                            or "assumed per case" in f.lower()) for f in flags)
-            if _derived:
+            if _derived and set_basis == "per_bottle" and isinstance(p_ppc, (int, float)):
                 upc = r.units_per_case
-                if set_basis == "per_bottle" and isinstance(r.price_per_case, (int, float)):
-                    raw = r.price_per_case            # the source column value
-                    new_ppu = raw
-                    new_ppc = raw * upc if isinstance(upc, (int, float)) and upc > 1 else raw
-                    if apply:
-                        r.price_per_unit = round(new_ppu, 4)
-                        r.price_per_case = round(new_ppc, 4)
-                    changed = True
-                # per_case: values already reflect per-case; nothing to move.
+                raw = p_ppc                           # the source column value
+                p_ppu = round(raw, 4)
+                p_ppc = round(raw * upc, 4) if isinstance(upc, (int, float)) and upc > 1 else round(raw, 4)
+                changed = True
+            # per_case: values already reflect per-case; only the flag is cleared.
 
         # Currency confirm + EUR re-derivation (after any basis change).
         if set_currency:
-            rate, eff, src_label, fallback = get_eur_rate(cur_code, getattr(r, "offer_date", None))
-            ppu = r.price_per_unit if r.price_per_unit is not None else before["ppu"]
-            ppc = r.price_per_case if r.price_per_case is not None else before["ppc"]
-            if apply:
-                r.currency = cur_code
-                r.fx_rate = rate
-                r.fx_source = src_label
-                if hasattr(r, "fx_date"):
-                    r.fx_date = eff
-                r.price_per_unit_eur = round(ppu * rate, 4) if isinstance(ppu, (int, float)) else None
-                r.price_per_case_eur = round(ppc * rate, 4) if isinstance(ppc, (int, float)) else None
+            rate, eff, src_label, _fb = get_eur_rate(cur_code, getattr(r, "offer_date", None))
+            p_cur, p_fx_rate, p_fx_source, p_fx_date = cur_code, rate, src_label, eff
+            p_ppu_eur = round(p_ppu * rate, 4) if isinstance(p_ppu, (int, float)) else None
+            p_ppc_eur = round(p_ppc * rate, 4) if isinstance(p_ppc, (int, float)) else None
             changed = True
         elif set_basis == "per_bottle":
-            # basis moved but currency unchanged → refresh EUR from stored fx_rate
-            rate = r.fx_rate if isinstance(getattr(r, "fx_rate", None), (int, float)) and r.fx_rate else 1.0
-            if apply and isinstance(r.price_per_unit, (int, float)):
-                r.price_per_unit_eur = round(r.price_per_unit * rate, 4)
-                if isinstance(r.price_per_case, (int, float)):
-                    r.price_per_case_eur = round(r.price_per_case * rate, 4)
+            # basis moved, currency unchanged → refresh EUR from the stored rate
+            rate = p_fx_rate if isinstance(p_fx_rate, (int, float)) and p_fx_rate else 1.0
+            p_ppu_eur = round(p_ppu * rate, 4) if isinstance(p_ppu, (int, float)) else p_ppu_eur
+            p_ppc_eur = round(p_ppc * rate, 4) if isinstance(p_ppc, (int, float)) else p_ppc_eur
 
         # Drop the now-resolved flags, then recompute review from what remains.
         new_flags = [f for f in flags if not (isinstance(f, str) and _flag_resolved(f))]
@@ -743,10 +738,17 @@ def file_override(
             changed = True
         review_worthy = any(isinstance(f, str) and f.strip()
                             and not any(p in f for p in INFO) for f in new_flags)
-        if apply:
+
+        if apply and (changed or bool(r.needs_manual_review) != review_worthy):
+            r.supplier_name = p_supplier
+            r.price_per_unit, r.price_per_case = p_ppu, p_ppc
+            r.currency = p_cur
+            r.price_per_unit_eur, r.price_per_case_eur = p_ppu_eur, p_ppc_eur
+            r.fx_rate, r.fx_source = p_fx_rate, p_fx_source
+            if hasattr(r, "fx_date"):
+                r.fx_date = p_fx_date
             r.error_flags = _json.dumps(new_flags)
-            if bool(r.needs_manual_review) != review_worthy:
-                r.needs_manual_review = review_worthy
+            r.needs_manual_review = review_worthy
         if before["review"] and not review_worthy:
             cleared_review += 1
 
@@ -756,9 +758,8 @@ def file_override(
             if len(sample) < 12:
                 sample.append({"uid": r.uid, "brand": r.brand, "product": r.product_name,
                                "before": before,
-                               "after": {"supplier": set_supplier or before["supplier"],
-                                         "currency": cur_code or before["currency"],
-                                         "ppu": r.price_per_unit, "ppc": r.price_per_case,
+                               "after": {"supplier": p_supplier, "currency": p_cur,
+                                         "ppu": p_ppu, "ppc": p_ppc, "ppu_eur": p_ppu_eur,
                                          "review": review_worthy}})
     if apply:
         db.commit()
