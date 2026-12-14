@@ -35,22 +35,27 @@ def _name(r: Dict[str, Any]) -> str:
 
 
 import re as _re_alc
-_ALCO_CAT_RE = _re_alc.compile(
+# SPIRIT sub-category words only — used by the per-bottle plausibility floor. The
+# broad category slug ("wines_spirits") is deliberately NOT consulted: it lumps
+# cheap beer/lager/cider (legitimately <€1/unit) in with spirits and would
+# false-flag them (Valehaven Oatfen Lager €0.52). Wine/champagne are excluded too
+# — their excise is low-to-zero, so a cheap bottle is plausible, not an error.
+_SPIRIT_SUB_RE = _re_alc.compile(
     r"spirit|whisk|vodka|\bgin\b|\brum\b|tequila|cognac|brandy|liqueur|"
-    r"\bwine\b|champagne|aperitif|vermouth|amaro|bourbon|scotch",
+    r"aperitif|vermouth|amaro|bourbon|scotch|armagnac|grappa|mezcal|absinthe|aquavit",
     _re_alc.IGNORECASE)
 
 
-def _is_alcoholic(r: Dict[str, Any]) -> bool:
-    """True when the row is a ≥15% ABV product or its category/sub-category names
-    a spirit/wine. Used by the per-bottle plausibility floor (check_source_fidelity
-    test I) — the excise/VAT floor only applies to alcohol, so a cheap non-alcoholic
-    unit (a mixer, a 120-pack PET) is never flagged by it."""
+def _is_spirit(r: Dict[str, Any]) -> bool:
+    """True when the row is a high-excise SPIRIT, the only class the per-bottle
+    plausibility floor (check_source_fidelity test I) applies to. A known ABV
+    decides it — spirits are ≥15%, beer/cider/RTD/table wine are not — so a cheap
+    4% lager is never floored. When the ABV is unknown, a spirit SUB-category
+    (Liqueur, Brandy, Vodka, …) is trusted; the umbrella category is not."""
     ap = r.get("alcohol_percent")
-    if isinstance(ap, (int, float)) and ap >= 15:
-        return True
-    cat = f"{r.get('category_slug') or ''} {r.get('sub_category') or ''}"
-    return bool(_ALCO_CAT_RE.search(cat))
+    if isinstance(ap, (int, float)):
+        return ap >= 15
+    return bool(_SPIRIT_SUB_RE.search(str(r.get("sub_category") or "")))
 
 
 def check_field_accuracy(rows: List[Dict[str, Any]]) -> List[str]:
@@ -356,7 +361,7 @@ def check_source_fidelity(rows: List[Dict[str, Any]],
                        and "calculated from price_per_case" in f for f in _ef)
         if (_derived and isinstance(_ppu_eur, (int, float)) and 0 < _ppu_eur < 2.5
                 and isinstance(_ml, (int, float)) and _ml >= 500
-                and _is_alcoholic(r)):
+                and _is_spirit(r)):
             issues.append(
                 f"{name}: per-bottle price €{_ppu_eur:.2f} is implausibly low for a "
                 f"{_ml:g} ml spirit — derived from an unconfirmed case-price basis; "

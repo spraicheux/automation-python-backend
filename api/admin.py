@@ -596,6 +596,182 @@ def regate_review(
             "sample": sample}
 
 
+@router.post("/admin/file-override", dependencies=[Depends(_require_admin)])
+def file_override(
+    source_file_id: str = "",
+    filename_pattern: str = "",
+    set_supplier: str = "",
+    only_if_supplier: str = "",
+    set_currency: str = "",
+    set_basis: str = "",          # "per_bottle" | "per_case"
+    apply: bool = False,
+    db: Session = Depends(get_db),
+):
+    """Apply a human-confirmed, FILE-LEVEL correction to every row of one source
+    file in a single step (Samuel 2026-12-14 pt5): the three things a whole file
+    gets wrong at once, fixed once instead of row by row.
+
+      set_supplier   — stamp the real supplier on a file that imported as
+                       "Not Found" (Alcodis 1,593; the WhatsApp drinks list 1,357).
+                       only_if_supplier restricts it (e.g. only_if_supplier="Not Found").
+      set_currency   — confirm the denomination for a file whose price carried a
+                       bare "$" (HAZ 735). Re-derives the EUR comparables at the ECB
+                       rate and removes the "no/ambiguous currency" flags.
+      set_basis      — confirm whether the file's single price column is per_bottle
+                       or per_case. per_bottle re-derives price_per_unit/﻿price_per_case
+                       for the rows whose basis was ASSUMED (the ALCODIS April list:
+                       Malibu/Metaxa were divided as if per-case); per_case confirms
+                       the existing values. Either way the assumed-basis review flags
+                       are cleared.
+
+    After the correction, needs_manual_review is RECOMPUTED for the touched rows
+    from whatever flags remain (same informational-flag rule as sync-review-flags):
+    a row with no remaining review-worthy flag is cleared, so confirming the file
+    drops its review load. Scoped to ONE file; dry-run unless apply=true.
+    """
+    import json as _json
+    from core.fx_rates import get_eur_rate
+
+    if not source_file_id and (not filename_pattern or len(filename_pattern) < 3):
+        raise HTTPException(status_code=400,
+                            detail="give source_file_id or filename_pattern (≥3 chars)")
+    if not (set_supplier or set_currency or set_basis):
+        raise HTTPException(status_code=400,
+                            detail="nothing to do: set set_supplier / set_currency / set_basis")
+    if set_basis and set_basis not in ("per_bottle", "per_case"):
+        raise HTTPException(status_code=400, detail="set_basis must be 'per_bottle' or 'per_case'")
+    cur_code = ""
+    if set_currency:
+        from core.field_check import _KNOWN_CUR
+        cur_code = set_currency.strip().upper()
+        if cur_code not in _KNOWN_CUR:
+            raise HTTPException(status_code=400, detail=f"unknown currency '{cur_code}'")
+
+    # Informational flags that never, by themselves, require review — mirrors
+    # api/admin.sync_review_flags.INFO_PATTERNS (keep in sync).
+    INFO = ("brand name corrected", "ean_code repaired", "price_per_case calculated from",
+            "price_per_unit calculated from", "MOQ converted", "Quantity converted from",
+            "sub_category inferred from brand name", "Quantity in bottles",
+            "quantity_case not explicitly stated", "Full Truck Load", "custom_status not found",
+            "refillable_status not found", "compound location", "alternative-location",
+            "alternative locations", "ean_code invalid", "offer date not stated")
+
+    def _flag_resolved(f: str) -> bool:
+        """Flags this override makes obsolete and should drop before recompute."""
+        fl = f.lower()
+        if set_currency and ("has a price but no currency" in fl
+                             or "does not confirm the currency" in fl
+                             or ("currency" in fl and ("ambig" in fl or "to be confirmed" in fl
+                                                       or "denomination" in fl or "unconfirmed" in fl))):
+            return True
+        if set_basis and ("assumed per case" in fl or "implausibly low" in fl
+                          or "price basis was assumed" in fl):
+            return True
+        return False
+
+    q = db.query(OfferItemDB)
+    if source_file_id:
+        q = q.filter(OfferItemDB.source_file_id == source_file_id)
+    else:
+        q = q.filter(OfferItemDB.source_filename.ilike(filename_pattern))
+    if only_if_supplier:
+        q = q.filter(OfferItemDB.supplier_name == only_if_supplier)
+    rows = q.all()
+
+    touched = 0
+    cleared_review = 0
+    sample = []
+    files = set()
+    for r in rows:
+        before = {"supplier": r.supplier_name, "currency": r.currency,
+                  "ppu": r.price_per_unit, "ppc": r.price_per_case,
+                  "ppu_eur": r.price_per_unit_eur, "review": bool(r.needs_manual_review)}
+        try:
+            flags = _json.loads(r.error_flags) if isinstance(r.error_flags, str) else (r.error_flags or [])
+            if not isinstance(flags, list):
+                flags = []
+        except Exception:
+            flags = []
+        changed = False
+
+        if set_supplier and r.supplier_name != set_supplier:
+            if apply:
+                r.supplier_name = set_supplier
+            changed = True
+
+        # Basis re-derivation (only rows whose basis was assumed/derived).
+        if set_basis:
+            _derived = any(isinstance(f, str) and ("calculated from price_per_case" in f
+                           or "assumed per case" in f.lower()) for f in flags)
+            if _derived:
+                upc = r.units_per_case
+                if set_basis == "per_bottle" and isinstance(r.price_per_case, (int, float)):
+                    raw = r.price_per_case            # the source column value
+                    new_ppu = raw
+                    new_ppc = raw * upc if isinstance(upc, (int, float)) and upc > 1 else raw
+                    if apply:
+                        r.price_per_unit = round(new_ppu, 4)
+                        r.price_per_case = round(new_ppc, 4)
+                    changed = True
+                # per_case: values already reflect per-case; nothing to move.
+
+        # Currency confirm + EUR re-derivation (after any basis change).
+        if set_currency:
+            rate, eff, src_label, fallback = get_eur_rate(cur_code, getattr(r, "offer_date", None))
+            ppu = r.price_per_unit if r.price_per_unit is not None else before["ppu"]
+            ppc = r.price_per_case if r.price_per_case is not None else before["ppc"]
+            if apply:
+                r.currency = cur_code
+                r.fx_rate = rate
+                r.fx_source = src_label
+                if hasattr(r, "fx_date"):
+                    r.fx_date = eff
+                r.price_per_unit_eur = round(ppu * rate, 4) if isinstance(ppu, (int, float)) else None
+                r.price_per_case_eur = round(ppc * rate, 4) if isinstance(ppc, (int, float)) else None
+            changed = True
+        elif set_basis == "per_bottle":
+            # basis moved but currency unchanged → refresh EUR from stored fx_rate
+            rate = r.fx_rate if isinstance(getattr(r, "fx_rate", None), (int, float)) and r.fx_rate else 1.0
+            if apply and isinstance(r.price_per_unit, (int, float)):
+                r.price_per_unit_eur = round(r.price_per_unit * rate, 4)
+                if isinstance(r.price_per_case, (int, float)):
+                    r.price_per_case_eur = round(r.price_per_case * rate, 4)
+
+        # Drop the now-resolved flags, then recompute review from what remains.
+        new_flags = [f for f in flags if not (isinstance(f, str) and _flag_resolved(f))]
+        if new_flags != flags:
+            changed = True
+        review_worthy = any(isinstance(f, str) and f.strip()
+                            and not any(p in f for p in INFO) for f in new_flags)
+        if apply:
+            r.error_flags = _json.dumps(new_flags)
+            if bool(r.needs_manual_review) != review_worthy:
+                r.needs_manual_review = review_worthy
+        if before["review"] and not review_worthy:
+            cleared_review += 1
+
+        if changed or (before["review"] != review_worthy):
+            touched += 1
+            files.add(r.source_filename)
+            if len(sample) < 12:
+                sample.append({"uid": r.uid, "brand": r.brand, "product": r.product_name,
+                               "before": before,
+                               "after": {"supplier": set_supplier or before["supplier"],
+                                         "currency": cur_code or before["currency"],
+                                         "ppu": r.price_per_unit, "ppc": r.price_per_case,
+                                         "review": review_worthy}})
+    if apply:
+        db.commit()
+    return {"applied": apply, "source_file_id": source_file_id or None,
+            "filename_pattern": filename_pattern or None,
+            "set_supplier": set_supplier or None, "only_if_supplier": only_if_supplier or None,
+            "set_currency": cur_code or None, "set_basis": set_basis or None,
+            "rows_examined": len(rows), "rows_touched": touched,
+            "rows_review_cleared": cleared_review,
+            "distinct_source_filenames": sorted(f for f in files if f),
+            "sample": sample}
+
+
 @router.post("/admin/fix-ean", dependencies=[Depends(_require_admin)])
 def fix_ean(
     old_ean: str,
