@@ -978,14 +978,19 @@ async def get_best_prices(
         lowest_qualified_nominal_price = None
         lowest_qualified_nominal_peer = None
         lowest_qualified_nominal_date = None
+        # recon126 (Samuel pt1): detect per-bottle prices mis-divided as if
+        # per-case across the WHOLE SKU group, not per commercial peer. The two
+        # Clase Azul Reposado rows (€20.17 and €128.58) sit in different peer
+        # buckets — one carries T1 customs — so a per-peer comparison sees only
+        # one offer each and cannot spot the 6× (= pack) gap. The consensus that
+        # reveals a basis error lives at the SKU level, and a 6× price gap on the
+        # same bottle is never explained by incoterm/customs, so comparing across
+        # the SKU group is sound for this signal. Rows named here are excluded
+        # from every peer's trusted headline below and annotated on their offer.
+        _basis_bad = _basis_error_uids(rows_in)
         for pg_key, pg_rows in peer_buckets.items():
             pg_sorted = sorted(pg_rows, key=lambda r: r.price_per_unit_eur or float('inf'))
             head = pg_sorted[0]
-            # recon126 (Samuel pt1): rows whose derived per-unit is ~1/pack of
-            # the SKU's peer consensus — a per-bottle price mis-divided as if
-            # per-case. Excluded from the trusted headline below and annotated
-            # on their offer so the drawer shows why.
-            _basis_bad = _basis_error_uids(pg_sorted)
             qualified = all(
                 is_peer_group_qualified(r.incoterm, r.location) for r in pg_rows
             )
@@ -1114,8 +1119,11 @@ async def get_best_prices(
             # Ultimate display fallback still prefers a row with a named seller
             # over an unidentified one, so best_supplier can only read
             # "Not Found" for a peer that has no identifiable seller at all.
+            # recon126 pt1: a basis-error row is preferred last, so a peer with
+            # any clean row never displays the mis-divided price as its best.
             _resolved_sorted = [r for r in pg_sorted
-                                if not _is_unidentified_supplier(r)]
+                                if not _is_unidentified_supplier(r)
+                                and r.uid not in _basis_bad]
             best_row = (active_rows[0] if active_rows
                         else historical_rows[0] if historical_rows
                         else _resolved_sorted[0] if _resolved_sorted
