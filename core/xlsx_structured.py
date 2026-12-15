@@ -166,6 +166,15 @@ _FIELD_SYNONYMS: Dict[str, str] = {
     "line": "_line_name", "product line": "_line_name",
     "line description": "product_name", "article": "product_name",
     "size": "_size", "volume": "_size", "format": "_size", "capacity": "_size",
+    # ABV synonyms seen in the 98-file sample (Samuel 2026-12-15). Safe general
+    # aliases — they do not, on their own, push a sheet past the structured-reader
+    # threshold, so a file the LLM should keep is never hijacked.
+    # NB: most of the other "unmapped" sample Excel files are LEFT on the AI path
+    # ON PURPOSE — forcing them deterministic would capture the structure but drop
+    # the PRICE (the source states no per-bottle/per-case basis, so the reader
+    # correctly withholds it), which is worse than the AI result. The one safe win
+    # is a price header that NAMES its basis (handled in _match_header below).
+    "degre": "alcohol_percent", "degree": "alcohol_percent", "alco": "alcohol_percent",
     # A column whose header is a bare currency ("EUR", "USD") holds the unit
     # price in that currency (the price column in the EU wholesale template and
     # hot-offer sheets). A header literally named "Currency"/"Ccy" stays the
@@ -260,6 +269,18 @@ def _match_header(norm: str, extra: Optional[Dict[str, str]] = None) -> Optional
         return "_incoterm_header"
     if norm in _FIELD_SYNONYMS:
         return _FIELD_SYNONYMS[norm]
+    # A price header that NAMES its basis maps straight to the basis'd field,
+    # even amid extra tokens the generic "price eur" alias would otherwise
+    # flatten to a basis-unknown value (Samuel 2026-12-15: "PRICE EUR / BTL /
+    # DAP WAREHOUSE" is an explicit per-bottle price). Only fires on a price
+    # column; a bare "SPECIAL PRICES"/"PRICE (USD)" with no basis word stays a
+    # basis-unknown value, so an unstated basis is never silently assumed.
+    if "price" in norm.split() or norm.startswith("price ") or norm.endswith(" price"):
+        _toks = set(norm.split())
+        if _toks & {"btl", "btls", "bottle", "bottles"}:
+            return "price_per_unit"
+        if _toks & {"case", "cases", "cs", "carton", "cartons"}:
+            return "price_per_case"
     # token-subset fallback: "offer date (utc)" → "offer date"
     for syn, field in _FIELD_SYNONYMS.items():
         if norm == syn or norm.startswith(syn + " ") or norm.endswith(" " + syn):
