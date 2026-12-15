@@ -885,6 +885,90 @@ def test_pack_spec_not_read_as_retail_quantity():
     assert o.get("quantity_bottles") is None
 
 
+# ── recon130: Samuel 2026-12-16 pt4 — "PER CASE OF N BOTTLES" / "PER N BOTTLES"
+# price headers are a CASE price (not per bottle), and the pack count embedded in
+# the header is honoured so the per-bottle price derives correctly. The bug:
+# "PRICE EUR PER CASE OF 6 BOTTLES" stored €120 as €120/bottle → €720/case, with
+# NO review flag. Each case uses a different product/figure so the RULE is locked,
+# not a phrasing. ─────────────────────────────────────────────────────────────
+def test_match_header_per_case_phrases_are_case_prices():
+    from core.xlsx_structured import _match_header
+    assert _match_header("price eur per case of 6 bottles") == "price_per_case"
+    assert _match_header("price eur per 6 bottles") == "price_per_case"
+    assert _match_header("price eur per case") == "price_per_case"
+    assert _match_header("price per carton of 12 bottles") == "price_per_case"
+    # a SINGULAR per-bottle header is still a unit price
+    assert _match_header("price eur per bottle") == "price_per_unit"
+    assert _match_header("price / btl / dap warehouse") == "price_per_unit"
+    # a bare price with no basis word stays basis-unknown (never silently assumed)
+    assert _match_header("special prices") in (None, "_price_value")
+
+
+def _hdr_pack_wb(path, price_header):
+    # A sheet whose pack lives ONLY inside the price header (no pack column) —
+    # the exact shape Samuel reported. Columns: ref / article / abv / available /
+    # <price_header> / delivery  = 6 recognised fields (clears the score gate).
+    wb = Workbook(); ws = wb.active; ws.title = "Offer"
+    ws.append(["HARBOUR SPIRITS BV", "HS-7", "2026-12-16"])
+    ws.append(["Supplier ref", "Article", "ABV", "Available", price_header, "Delivery"])
+    ws.append(["S01", "Harbour Reserve Vodka 1L", "40", "50 cases", 120, "EXW NL"])
+    wb.save(path)
+
+
+def test_price_header_per_case_of_n_bottles_divides_correctly():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "percaseof6.xlsx")
+        _hdr_pack_wb(p, "PRICE EUR PER CASE OF 6 BOTTLES")
+        rows = _by_name(p)
+    r = rows["Harbour Reserve Vodka 1L"]
+    # €120 is the CASE price, the pack (6) comes from the header, the per-bottle
+    # price is €20. OLD: price_per_unit=120 → price_per_case=720, no flag.
+    assert r["price_per_case"] == 120.0
+    assert r["units_per_case"] == 6.0
+    assert r["price_per_unit"] == 20.0
+    assert not r.get("needs_manual_review")
+
+
+def test_price_header_per_n_bottles_divides_correctly():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "per6.xlsx")
+        _hdr_pack_wb(p, "PRICE EUR PER 6 BOTTLES")
+        rows = _by_name(p)
+    r = rows["Harbour Reserve Vodka 1L"]
+    assert r["price_per_case"] == 120.0
+    assert r["units_per_case"] == 6.0
+    assert r["price_per_unit"] == 20.0
+    assert not r.get("needs_manual_review")
+
+
+def test_price_header_per_single_bottle_stays_unit():
+    # A genuine per-bottle header is a UNIT price; no phantom case pack invented.
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "perbottle.xlsx")
+        _hdr_pack_wb(p, "PRICE EUR PER BOTTLE")
+        rows = _by_name(p)
+    r = rows["Harbour Reserve Vodka 1L"]
+    assert r["price_per_unit"] == 120.0
+    # no "of N bottles" pack in the header → nothing fabricated from it
+    assert not r.get("needs_manual_review")
+
+
+def test_bare_price_header_no_basis_requires_confirmation():
+    # Samuel 2026-12-16 pt3: a bare "Price EUR" column states NO basis anywhere
+    # (no per-case/per-bottle word, no basis column, no note) → the amount is
+    # retained as-quoted and flagged, NEVER silently assumed per bottle or per
+    # case. OLD: stored as price_per_unit=120, green (Samuel's €36÷6 class — a
+    # guess that passes a price floor when no comparable supplier exists).
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "barebasis.xlsx")
+        _hdr_pack_wb(p, "Price EUR")
+        rows = _by_name(p)
+    r = rows["Harbour Reserve Vodka 1L"]
+    assert r["price_per_unit"] is None and r["price_per_case"] is None
+    assert r["needs_manual_review"] is True
+    assert "basis not stated" in " ".join(r.get("error_flags") or []).lower()
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     passed = 0

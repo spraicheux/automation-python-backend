@@ -129,6 +129,10 @@ def init_db():
             # person split out of a "Company - Person" supplier string.
             ("moq_text",              "VARCHAR(64)"),
             ("contact_name",          "VARCHAR(255)"),
+            # Samuel 2026-12-16 pt5: reversible file-override — JSON snapshot of a
+            # row's pre-override comparable values, so a correction can be undone
+            # and the original supplier price is preserved and recoverable.
+            ("override_backup",       "TEXT"),
         ]
         with engine.begin() as conn:
             for col, coltype in added_columns:

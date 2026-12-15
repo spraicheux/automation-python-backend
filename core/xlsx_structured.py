@@ -277,10 +277,21 @@ def _match_header(norm: str, extra: Optional[Dict[str, str]] = None) -> Optional
     # basis-unknown value, so an unstated basis is never silently assumed.
     if "price" in norm.split() or norm.startswith("price ") or norm.endswith(" price"):
         _toks = set(norm.split())
+        # A per-case / multi-bottle phrase is a CASE price even though it names
+        # "bottles": "per case", "per case of 6 bottles", "per 6 bottles". Decide
+        # case BEFORE the singular per-bottle test, so "… of 6 bottles" is never
+        # read as a per-bottle price (Samuel 2026-12-16: "PRICE EUR PER CASE OF 6
+        # BOTTLES" and "PRICE EUR PER 6 BOTTLES" stored €120 as €120/bottle →
+        # €720/case with no review flag). "per 6 bottles" = a case of 6; only a
+        # SINGULAR "per bottle" / "/btl" (no count, no case word) is per-unit.
+        _case_phrase = bool(
+            _toks & {"case", "cases", "cs", "carton", "cartons"}
+            or re.search(r"per\s+\d+\s*(?:btl|btls|bottle|bottles)", norm)
+            or re.search(r"\d+\s*(?:btl|btls|bottle|bottles)", norm))
+        if _case_phrase:
+            return "price_per_case"
         if _toks & {"btl", "btls", "bottle", "bottles"}:
             return "price_per_unit"
-        if _toks & {"case", "cases", "cs", "carton", "cartons"}:
-            return "price_per_case"
     # token-subset fallback: "offer date (utc)" → "offer date"
     for syn, field in _FIELD_SYNONYMS.items():
         if norm == syn or norm.startswith(syn + " ") or norm.endswith(" " + syn):
@@ -1048,14 +1059,29 @@ def extract_structured_products(file_path: str,
         # honoured (2026-11-24). Apply it to a priced row that has no currency of
         # its own. A bare "$" in a heading is ambiguous and is NOT taken as USD.
         sheet_price_currency = None
+        # The pack count can live INSIDE the price header itself ("PRICE EUR PER
+        # CASE OF 6 BOTTLES", "PRICE EUR PER 6 BOTTLES") when the file has no
+        # separate pack column. Capture it so a per-case price divides to the
+        # right per-bottle figure (€120 / 6 = €20, not €120/bottle). Only read
+        # from a per-case price header; a per-bottle header states no pack.
+        sheet_pack_from_header = None
         for _hc, _hf in colmap.items():
             if _hf in ("price_per_case", "price_per_unit", "_price_value"):
-                _hcm = re.search(r"\b(EUR|USD|GBP|CHF|HKD|SGD)\b",
-                                 str(ws.cell(row=header_row, column=_hc).value or ""),
-                                 re.IGNORECASE)
-                if _hcm:
-                    sheet_price_currency = _hcm.group(1).upper()
-                    break
+                _hv = str(ws.cell(row=header_row, column=_hc).value or "")
+                if sheet_price_currency is None:
+                    _hcm = re.search(r"\b(EUR|USD|GBP|CHF|HKD|SGD)\b", _hv, re.IGNORECASE)
+                    if _hcm:
+                        sheet_price_currency = _hcm.group(1).upper()
+                if sheet_pack_from_header is None and _hf == "price_per_case":
+                    _pm = (re.search(r"case\s+of\s+(\d+)", _hv, re.IGNORECASE)
+                           or re.search(r"per\s+(\d+)\s*(?:btl|btls|bottle|bottles)", _hv, re.IGNORECASE))
+                    if _pm:
+                        try:
+                            _pn = int(_pm.group(1))
+                            if 1 < _pn <= 240:
+                                sheet_pack_from_header = float(_pn)
+                        except ValueError:
+                            pass
 
         # Supplier from a title row ABOVE the header ("Larch Pier Trading BV |
         # Stock circular LP-207") — the structured sheet has no supplier column
@@ -1559,8 +1585,29 @@ def extract_structured_products(file_path: str,
                          ("bottle", "btl", "unit", "piece", "each")):
                     prod["price_per_unit"] = price_value
                 elif prod.get("price_per_unit") is None and prod.get("price_per_case") is None:
-                    # basis unstated → the common bottle price
-                    prod["price_per_unit"] = price_value
+                    # Samuel 2026-12-16 pt3: the basis could NOT be established from
+                    # the document — no basis'd header, no "Price basis" column, no
+                    # per-case/per-bottle word in a note. Previously this was
+                    # silently assumed "the common bottle price", which could be
+                    # wrong by the pack factor in either direction (a €36 per-case
+                    # price stored as €36/bottle, or vice-versa). Per the client's
+                    # rule, an unestablished basis must REQUIRE CONFIRMATION, not a
+                    # guess: retain the amount as-quoted, leave the comparable
+                    # fields blank, and flag for review so it cannot enter a trusted
+                    # comparison until the basis is confirmed (e.g. via the
+                    # file-level override).
+                    cur = (prod.get("currency") or "").strip()
+                    _extra = prod.pop("_basis_cur_note", None)
+                    _extra = f" ({_extra})" if _extra else ""
+                    _amt = f"{cur} {price_value:g}".strip()
+                    prod["commercial_conditions"] = (
+                        f"As quoted: {_amt}".strip()
+                        + " — price basis not stated in the document" + _extra
+                        + "; confirm per bottle or per case before comparison.")
+                    flags = prod.setdefault("error_flags", [])
+                    flags.append("price basis not stated — amount retained "
+                                 "as-quoted, excluded from comparison")
+                    prod["needs_manual_review"] = True
             # A priced line that still carries a TBC / on-request clause for a
             # second delivery option keeps its price but is flagged for review
             # ("EUR 171.00/case applies to DAP Antwerp only; EXW Breda TBC").
@@ -1689,7 +1736,12 @@ def extract_structured_products(file_path: str,
                           r"|dollar[^.]*?(?:to\s+be\s+confirmed|canada|unclear)",
                           row_text, re.IGNORECASE)
                     and (prod.get("price_per_unit") is not None
-                         or prod.get("price_per_case") is not None)):
+                         or prod.get("price_per_case") is not None
+                         # A basis-unstated amount is kept as-quoted (prices
+                         # blanked) but its currency can still be unconfirmed —
+                         # clear the guessed currency here too (Samuel pt3 + the
+                         # "Canada or US" ambiguous-dollar rule together).
+                         or "as quoted" in (prod.get("commercial_conditions") or "").lower())):
                 prod["currency"] = None
                 prod["price_per_unit_eur"] = None
                 prod["price_per_case_eur"] = None
@@ -2576,6 +2628,13 @@ def extract_structured_products(file_path: str,
                         prod["retail_state"] = "miniature"
                     elif re.search(r"\bretail\b", _nm_rs):
                         prod["retail_state"] = "retail"
+            # Pack stated only in the price header ("PER CASE OF 6 BOTTLES") —
+            # apply it when the row has a case price but no pack of its own, so
+            # the per-bottle price derives correctly downstream (Samuel pt4).
+            if (sheet_pack_from_header
+                    and not prod.get("units_per_case")
+                    and prod.get("price_per_case") is not None):
+                prod["units_per_case"] = sheet_pack_from_header
             prod["_structured_source"] = f"{ws.title}:row{r}"
             # Keep the full row text on the row so downstream deterministic passes
             # (co-equal delivery split, etc.) can read an annotation that lives in

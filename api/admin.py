@@ -604,6 +604,7 @@ def file_override(
     only_if_supplier: str = "",
     set_currency: str = "",
     set_basis: str = "",          # "per_bottle" | "per_case"
+    revert: bool = False,         # undo a prior override, restoring originals
     apply: bool = False,
     db: Session = Depends(get_db),
 ):
@@ -635,9 +636,65 @@ def file_override(
     if not source_file_id and (not filename_pattern or len(filename_pattern) < 3):
         raise HTTPException(status_code=400,
                             detail="give source_file_id or filename_pattern (≥3 chars)")
-    if not (set_supplier or set_currency or set_basis):
+    if not revert and not (set_supplier or set_currency or set_basis):
         raise HTTPException(status_code=400,
-                            detail="nothing to do: set set_supplier / set_currency / set_basis")
+                            detail="nothing to do: set set_supplier / set_currency / set_basis (or revert=true)")
+
+    # ── Reversal (Samuel pt5) ─────────────────────────────────────────────────
+    # Restore every row of the file that carries an override snapshot back to its
+    # pre-override values and clear the snapshot. The original supplier price is
+    # preserved in override_backup, so a correction is always recoverable. Idempotent:
+    # once restored the snapshot is gone, so a second revert touches nothing.
+    if revert:
+        q = db.query(OfferItemDB)
+        if source_file_id:
+            q = q.filter(OfferItemDB.source_file_id == source_file_id)
+        else:
+            q = q.filter(OfferItemDB.source_filename.ilike(filename_pattern))
+        q = q.filter(OfferItemDB.override_backup.isnot(None))
+        rows = q.all()
+        restored = 0
+        sample = []
+        files = set()
+        for r in rows:
+            try:
+                bak = _json.loads(r.override_backup)
+            except Exception:
+                continue
+            before = {"supplier": r.supplier_name, "currency": r.currency,
+                      "ppu": r.price_per_unit, "ppc": r.price_per_case,
+                      "ppu_eur": r.price_per_unit_eur, "review": bool(r.needs_manual_review)}
+            after = {"supplier": bak.get("supplier_name"), "currency": bak.get("currency"),
+                     "ppu": bak.get("price_per_unit"), "ppc": bak.get("price_per_case"),
+                     "ppu_eur": bak.get("price_per_unit_eur"),
+                     "review": bool(bak.get("needs_manual_review"))}
+            if apply:
+                r.supplier_name = bak.get("supplier_name")
+                r.currency = bak.get("currency")
+                r.price_per_unit = bak.get("price_per_unit")
+                r.price_per_case = bak.get("price_per_case")
+                r.price_per_unit_eur = bak.get("price_per_unit_eur")
+                r.price_per_case_eur = bak.get("price_per_case_eur")
+                r.fx_rate = bak.get("fx_rate")
+                r.fx_source = bak.get("fx_source")
+                if hasattr(r, "fx_date"):
+                    r.fx_date = bak.get("fx_date")
+                r.error_flags = bak.get("error_flags")
+                r.needs_manual_review = bak.get("needs_manual_review")
+                r.override_backup = None
+            restored += 1
+            files.add(r.source_filename)
+            if len(sample) < 12:
+                sample.append({"uid": r.uid, "brand": r.brand, "product": r.product_name,
+                               "before": before, "after": after})
+        if apply:
+            db.commit()
+        return {"applied": apply, "reverted": True,
+                "source_file_id": source_file_id or None,
+                "filename_pattern": filename_pattern or None,
+                "rows_with_backup": len(rows), "rows_restored": restored,
+                "distinct_source_filenames": sorted(f for f in files if f),
+                "sample": sample}
     if set_basis and set_basis not in ("per_bottle", "per_case"):
         raise HTTPException(status_code=400, detail="set_basis must be 'per_bottle' or 'per_case'")
     cur_code = ""
@@ -752,6 +809,23 @@ def file_override(
                             and not any(p in f for p in INFO) for f in new_flags)
 
         if apply and (changed or bool(r.needs_manual_review) != review_worthy):
+            # Snapshot the ORIGINAL comparable values the first time this row is
+            # changed (Samuel pt5), so the correction is reversible and the
+            # original supplier price is preserved. Only on the first change —
+            # repeated overrides never overwrite the true original.
+            if getattr(r, "override_backup", None) is None:
+                r.override_backup = _json.dumps({
+                    "supplier_name": r.supplier_name, "currency": r.currency,
+                    "price_per_unit": r.price_per_unit, "price_per_case": r.price_per_case,
+                    "price_per_unit_eur": r.price_per_unit_eur,
+                    "price_per_case_eur": r.price_per_case_eur,
+                    "fx_rate": getattr(r, "fx_rate", None),
+                    "fx_source": getattr(r, "fx_source", None),
+                    "fx_date": (str(getattr(r, "fx_date", None))
+                                if getattr(r, "fx_date", None) is not None else None),
+                    "error_flags": r.error_flags,
+                    "needs_manual_review": bool(r.needs_manual_review),
+                })
             r.supplier_name = p_supplier
             r.price_per_unit, r.price_per_case = p_ppu, p_ppc
             r.currency = p_cur

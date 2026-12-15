@@ -131,6 +131,11 @@ class OfferItemDB(Base):
     error_flags         = Column(Text, nullable=True)   # JSON array
     custom_status       = Column(String(128), nullable=True)
     processing_version  = Column(String(32), nullable=True)
+    # Samuel 2026-12-16 pt5 — reversible file-level corrections. The FIRST time a
+    # file-override changes a row it snapshots the pre-override comparable values
+    # here (JSON); a revert restores them and clears it. Preserves the original
+    # supplier price so any correction can be undone without re-ingesting.
+    override_backup     = Column(Text, nullable=True)    # JSON snapshot
 
     # Supersession (R-07): a later offer may explicitly replace an earlier one
     # from the same supplier. The source states this in free text —
