@@ -186,6 +186,69 @@ def _is_unidentified_supplier(row) -> bool:
     return str(sn).strip().lower() in _UNIDENTIFIED_SUPPLIER_SENTINELS
 
 
+def _row_flags(row) -> list:
+    """error_flags is a JSON-string column; return it as a list of strings."""
+    import json as _json
+    ef = getattr(row, "error_flags", None)
+    if isinstance(ef, str):
+        try:
+            ef = _json.loads(ef)
+        except (ValueError, TypeError):
+            return []
+    return [f for f in (ef or []) if isinstance(f, str)]
+
+
+# recon126 (Samuel 2026-12-15 pt1): price-basis root-cause guard.
+# The extractor defaults an UNLABELLED price to per-case and then derives a
+# per-bottle price by dividing by the pack (error flag "price_per_unit
+# calculated from price_per_case / units_per_case"). When the source figure was
+# really a per-BOTTLE price mislabelled as a case price, that division
+# understates the unit price by exactly the pack factor — Clase Azul Reposado
+# quoted "€121" (a bottle price) became €121/6 = €20.17 and won the headline,
+# while the SAME SKU from other sellers sat at ~€128. We detect this WITHOUT any
+# fixed price threshold or bottle-size gate (the retired ≥500 ml / €2.50 floor
+# missed 50 ml minis and premium bottles alike): a DERIVED per-unit that is
+# ~1/pack of what the same SKU costs from OTHER suppliers is a basis error. This
+# needs peer context, so it runs at peer-group assembly, not in the per-file
+# field check. Verified on live data 2026-12-15: catches the Clase Azul €20.17
+# row (and the 7 cheap Metaxa/Jägermeister/Malibu rows) with zero false
+# positives across the 40 legitimately-derived rows (Grey Goose, Dom Pérignon,
+# Hennessy, Patrón …) whose per-unit agrees with their peers.
+_DERIVED_PRICE_FLAG = "calculated from price_per_case"
+
+
+def _basis_error_uids(pg_rows) -> set:
+    """UIDs in one peer group whose DERIVED per-unit price is ~1/pack of the
+    group consensus — a per-bottle price mis-divided as if per-case. Returns an
+    empty set when there is no peer to compare against."""
+    priced = [r for r in pg_rows
+              if isinstance(getattr(r, "price_per_unit_eur", None), (int, float))
+              and r.price_per_unit_eur > 0]
+    if len(priced) < 2:
+        return set()
+    suspects = set()
+    for r in priced:
+        try:
+            upc = float(r.units_per_case) if r.units_per_case is not None else None
+        except (TypeError, ValueError):
+            upc = None
+        if not upc or upc <= 1:
+            continue
+        if not any(_DERIVED_PRICE_FLAG in f for f in _row_flags(r)):
+            continue
+        others = sorted(p.price_per_unit_eur for p in priced if p is not r)
+        if not others:
+            continue
+        n = len(others)
+        omed = (others[n // 2] if n % 2
+                else (others[n // 2 - 1] + others[n // 2]) / 2.0)
+        ratio = omed / r.price_per_unit_eur if r.price_per_unit_eur else 0
+        # ratio ≈ pack size ⇒ this row's "case price" was really a bottle price.
+        if abs(ratio - upc) <= max(0.5, upc * 0.15):
+            suspects.add(r.uid)
+    return suspects
+
+
 @router.get("/benchmarks")
 async def get_benchmarks(
     window: str = Query("12M", description="Time window: 1M | 3M | 6M | 12M | 24M | ALL"),
@@ -918,6 +981,11 @@ async def get_best_prices(
         for pg_key, pg_rows in peer_buckets.items():
             pg_sorted = sorted(pg_rows, key=lambda r: r.price_per_unit_eur or float('inf'))
             head = pg_sorted[0]
+            # recon126 (Samuel pt1): rows whose derived per-unit is ~1/pack of
+            # the SKU's peer consensus — a per-bottle price mis-divided as if
+            # per-case. Excluded from the trusted headline below and annotated
+            # on their offer so the drawer shows why.
+            _basis_bad = _basis_error_uids(pg_sorted)
             qualified = all(
                 is_peer_group_qualified(r.incoterm, r.location) for r in pg_rows
             )
@@ -985,6 +1053,21 @@ async def get_best_prices(
                     d['price_per_case'] = None
                     d['price_per_case_eur'] = None
                     d['units_per_case'] = None
+                # recon126 pt1: surface a mis-divided per-bottle price so the
+                # drawer shows it as under review and never as a live quote.
+                if r.uid in _basis_bad:
+                    d['needs_manual_review'] = True
+                    d['is_actionable'] = False
+                    d['basis_error'] = True
+                    _efl = list(d.get('error_flags') or [])
+                    _why = ("price basis error — this per-bottle price is ~1/pack "
+                            "of what the same product costs from other suppliers, "
+                            "so the quoted figure was a bottle price mislabelled as "
+                            "a case price; excluded from the best-price comparison "
+                            "until the basis is confirmed")
+                    if _why not in _efl:
+                        _efl.append(_why)
+                    d['error_flags'] = _efl
                 return d
             offers_with_flag = [_offer_dict(r) for r in pg_sorted]
             # Best price: prefer non-expired AND non-review offers for the
@@ -1011,6 +1094,10 @@ async def get_best_prices(
                            # (Samuel recon86: the Moor "Not Found" €12 row was
                            # the only unflagged row and so won the headline).
                            and not _is_unidentified_supplier(r)
+                           # recon126 pt1: a per-bottle price mis-divided as a
+                           # case price (~1/pack of its peers) is not a real
+                           # unit price and must not set the headline.
+                           and r.uid not in _basis_bad
                            and _within_actionable_window(r)]
             # Historical fallback — rows that would be eligible if not for
             # the ≤60-day actionable window. Used so a peer whose only
@@ -1022,7 +1109,8 @@ async def get_best_prices(
                                if not _is_expired(r)
                                and not r.needs_manual_review
                                and not getattr(r, 'superseded_by_uid', None)
-                               and not _is_unidentified_supplier(r)]
+                               and not _is_unidentified_supplier(r)
+                               and r.uid not in _basis_bad]
             # Ultimate display fallback still prefers a row with a named seller
             # over an unidentified one, so best_supplier can only read
             # "Not Found" for a peer that has no identifiable seller at all.
@@ -1044,7 +1132,13 @@ async def get_best_prices(
                 # flag it so the UI shows "No current offer" and labels the price
                 # historical instead of a live green quote (the €0.47 Ashmere Quay
                 # headline whose six entries were all EXPIRED).
-                "has_current_offer": bool(active_rows or historical_rows),
+                # recon126 (Samuel pt6): "current" must mean an ACTIVE offer
+                # inside the ≤60-day actionable window. A peer whose only eligible
+                # rows are historical (not expired, but older than the window)
+                # previously reported has_current_offer=true, so the dashboard
+                # showed a stale price as a live quote. Key off active_rows only;
+                # the historical headline still renders, flagged as historical.
+                "has_current_offer": bool(active_rows),
                 "best_is_expired": bool(_is_expired(best_row)),
                 "supplier_count": len({(r.supplier_name or r.sender_email or '')
                                        for r in pg_rows

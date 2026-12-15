@@ -346,26 +346,36 @@ def check_source_fidelity(rows: List[Dict[str, Any]],
                 f"{name}: price basis was ASSUMED per case, not stated in the "
                 f"source — confirm the basis; not a trusted best price until confirmed")
 
-        # (I) Implausibly low per-BOTTLE price DERIVED from a case price (Samuel
-        # 2026-12-14 pt6: Malibu €1.47, Metaxa €0.72 from the ALCODIS April list).
-        # When a single price column is assumed per-case and divided by the pack,
-        # the per-bottle figure can fall below what EU excise duty alone costs — a
-        # near-certain sign the column was per-bottle, not per-case. A branded
-        # ≥500 ml alcoholic product cannot wholesale below ~€2.50/bottle. Flag such
-        # a DERIVED price for review and benchmark exclusion; the file-level basis
-        # override then re-derives it correctly in one step. Legitimate case→unit
-        # derivations (Bacardi, Valehaven: €X/6 → €8–30/btl) are untouched.
+        # (I) Physically-impossible DERIVED per-bottle price for a spirit (Samuel
+        # 2026-12-15 pt1). The retired rule used a flat €2.50 floor gated to
+        # ≥500 ml, which MISSED 50 ml miniatures (a case price ÷ 120–192 gives a
+        # sub-cent per-unit) and could not separate a cheap mini from a premium
+        # bottle. It is replaced with a volume-NORMALISED floor justified by
+        # excise: a duty-paid spirit cannot wholesale below ~€2.50 per LITRE of
+        # product at ANY bottle size, so a derived per-unit implying less than
+        # that is a near-certain per-bottle/per-case basis error. The floor now
+        # scales to every size (a 50 ml mini floor is €0.125, a 1 L is €2.50),
+        # removing both the size gate and the fixed-amount threshold Samuel
+        # asked us to retire. It fires only on DERIVED prices, so explicitly
+        # quoted bottle prices and low-excise wine/beer (not _is_spirit) are
+        # untouched. The cross-supplier peer-relative guard in
+        # api/records._basis_error_uids catches basis errors that are not cheap
+        # enough to trip this floor (e.g. Clase Azul €121/6 = €20.17).
+        _SPIRIT_FLOOR_PER_L = 2.50
         _ppu_eur = r.get("price_per_unit_eur")
         _ml = r.get("unit_volume_ml")
         _derived = any(isinstance(f, str)
                        and "calculated from price_per_case" in f for f in _ef)
-        if (_derived and isinstance(_ppu_eur, (int, float)) and 0 < _ppu_eur < 2.5
-                and isinstance(_ml, (int, float)) and _ml >= 500
+        if (_derived and isinstance(_ppu_eur, (int, float)) and _ppu_eur > 0
+                and isinstance(_ml, (int, float)) and _ml > 0
+                and _ppu_eur / (_ml / 1000.0) < _SPIRIT_FLOOR_PER_L
                 and _is_spirit(r)):
+            _per_l = _ppu_eur / (_ml / 1000.0)
             issues.append(
-                f"{name}: per-bottle price €{_ppu_eur:.2f} is implausibly low for a "
-                f"{_ml:g} ml spirit — derived from an unconfirmed case-price basis; "
-                f"verify the price column basis; not a trusted best price")
+                f"{name}: per-bottle price €{_ppu_eur:.2f} for a {_ml:g} ml spirit "
+                f"(€{_per_l:.2f}/L) is below the cost of excise duty alone — "
+                f"derived from an unconfirmed case-price basis; verify the price "
+                f"column basis; not a trusted best price")
 
     # Emit one collapsed line per distinct marker reason: a single assumption
     # shared by every row (EPIC) becomes "12 rows: …", a one-off stays named.
