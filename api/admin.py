@@ -665,7 +665,19 @@ def file_override(
                                                        or "denomination" in fl or "unconfirmed" in fl))):
             return True
         if set_basis and ("assumed per case" in fl or "implausibly low" in fl
-                          or "price basis was assumed" in fl):
+                          or "price basis was assumed" in fl
+                          or "excise duty" in fl):
+            return True
+        # recon129 (Samuel pt5 — idempotency): a per_bottle override re-derives
+        # price_per_unit from the stored column value and treats that column as a
+        # bottle price. The "price_per_unit calculated from price_per_case /
+        # units_per_case" marker records the ORIGINAL per-case derivation; once
+        # the basis is confirmed per bottle it is stale, and if it survives a
+        # second run would see the row as still "derived" and multiply by the
+        # pack AGAIN (ppc → ppc×upc×upc). Drop it so the override is idempotent:
+        # the second apply finds no derivation marker, re-derives nothing, and is
+        # a no-op. (per_case leaves values as-is, so no marker change is needed.)
+        if set_basis == "per_bottle" and "calculated from price_per_case" in fl:
             return True
         return False
 
