@@ -186,6 +186,30 @@ def _is_unidentified_supplier(row) -> bool:
     return str(sn).strip().lower() in _UNIDENTIFIED_SUPPLIER_SENTINELS
 
 
+# recon128 (Samuel 2026-12-15 pt3): supplier-identity normalization.
+# One seller quoting under two names inflated the "cross-supplier" comparison —
+# "BLS" and "Balkan Luxury Supply Ltd." are the same house (53 of BLS's 54 EANs
+# are also Balkan's), so 52 of the 164 best-price groups were really a single
+# supplier under two labels. We collapse KNOWN aliases to one canonical identity
+# for the supplier COUNT (which drives the 2+-supplier comparison gate) and for
+# the displayed best_supplier, without touching peer grouping or the stored
+# rows. Only evidence-backed merges are listed here; name-only look-alikes
+# (FBC Trades / FBC Trades India, Elixe Market / Elixemarket — no shared EANs)
+# are left out until Samuel confirms them.
+_SUPPLIER_ALIASES = {
+    "bls": "Balkan Luxury Supply Ltd.",
+    "balkan luxury supply ltd.": "Balkan Luxury Supply Ltd.",
+    "balkan luxury supply ltd": "Balkan Luxury Supply Ltd.",
+}
+
+
+def _canonical_supplier(name):
+    """Fold a supplier label to its canonical identity for counting/display.
+    Unknown names pass through unchanged (trimmed)."""
+    s = (name or "").strip()
+    return _SUPPLIER_ALIASES.get(s.lower(), s)
+
+
 def _row_flags(row) -> list:
     """error_flags is a JSON-string column; return it as a list of strings."""
     import json as _json
@@ -1148,12 +1172,12 @@ async def get_best_prices(
                 # the historical headline still renders, flagged as historical.
                 "has_current_offer": bool(active_rows),
                 "best_is_expired": bool(_is_expired(best_row)),
-                "supplier_count": len({(r.supplier_name or r.sender_email or '')
+                "supplier_count": len({_canonical_supplier(r.supplier_name or r.sender_email or '')
                                        for r in pg_rows
                                        if not _is_unidentified_supplier(r)}),
                 "best_price_eur": best_row.price_per_unit_eur,
                 "best_uid": best_row.uid,
-                "best_supplier": best_row.supplier_name,
+                "best_supplier": _canonical_supplier(best_row.supplier_name),
                 "offers": offers_with_flag,
             }
             peers.append(entry)
@@ -1177,8 +1201,10 @@ async def get_best_prices(
         # ("Not Found") row does not make a product "multi-supplier". This both
         # de-pollutes the count and drives the 2+-supplier comparison gate
         # applied after the roll-up (Samuel recon86). An absent supplier keeps
-        # its legacy '' bucketing.
-        supplier_count = len({(r.supplier_name or r.sender_email or '')
+        # its legacy '' bucketing. recon128 pt3: fold known aliases (BLS =
+        # Balkan Luxury Supply Ltd.) so one seller under two names is not counted
+        # as a cross-supplier comparison.
+        supplier_count = len({_canonical_supplier(r.supplier_name or r.sender_email or '')
                               for r in rows_in
                               if not _is_unidentified_supplier(r)})
 
