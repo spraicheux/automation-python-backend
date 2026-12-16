@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from core.database import get_db
 from core.normalization import peer_group_id, peer_group_id_from_ean, is_peer_group_qualified, ean_key
+from core.eligibility import supplier_key as _supplier_key, basis_error_uids as _basis_error_uids
 from models.offer_item import OfferItemDB
 
 router = APIRouter()
@@ -117,6 +118,15 @@ def list_alerts(
         if any(ean_key(r.ean_code) in _cross_cat_eans for r in rows):
             continue
 
+        # Price-basis guard (Samuel recon131): the SAME exclusion Best Prices
+        # applies — a DERIVED per-unit that is ~1/pack of its peers is a
+        # per-bottle price mis-divided as a case price (Clase Azul €20.17 class).
+        # Such a row must neither announce a new best nor anchor a prior best in
+        # an alert, exactly as it is kept out of Best Prices. Scoped to this peer
+        # group; a basis-error row alone in its bucket fires no alert anyway
+        # (a group needs >= 2 rows), so per-group scope covers every alerting case.
+        _basis_bad = _basis_error_uids(rows)
+
         # Effective date = the stated offer_date, or (Samuel 2026-12-09 R8) the
         # date the offer ARRIVED through live intake when the supplier stated
         # none. A live WhatsApp/email offer with no written date is still a fresh
@@ -145,11 +155,14 @@ def list_alerts(
         # must come from a DIFFERENT supplier OR a DIFFERENT offer date
         # (older-than-current). Rows with the same supplier and same date
         # are same-batch duplicates and excluded from the prior-set.
-        _latest_sup = (latest.supplier_name or "").strip().lower()
+        # Supplier identity is compared by canonical key (Samuel recon131), so
+        # "BLS" and "Balkan Luxury Supply Ltd." count as the same house here and
+        # in the new-supplier/dedup tests below — no false same-batch split.
+        _latest_sup = _supplier_key(latest.supplier_name)
         _latest_date = _when(latest)
         prior = [
             r for r in rows[:-1]
-            if ((r.supplier_name or "").strip().lower() != _latest_sup)
+            if (_supplier_key(r.supplier_name) != _latest_sup)
             or (_when(r) is not None and _latest_date is not None
                 and _when(r) < _latest_date)
         ]
@@ -187,6 +200,9 @@ def list_alerts(
             if r.price_per_unit_eur is None or r.price_per_unit_eur <= 0:
                 return False
             if getattr(r, "needs_manual_review", False):
+                return False
+            # Price-basis guard — same rule as Best Prices (Samuel recon131).
+            if r.uid in _basis_bad:
                 return False
             # A row whose seller is affirmatively unidentified ("Not Found") is
             # not a quotable offer and must neither announce a new best price nor
@@ -240,8 +256,10 @@ def list_alerts(
                        f"({delta_pct:.1f}%)")
         else:
             # Did a NEW supplier just come in with a competitive offer?
-            latest_supplier = (latest.supplier_name or "").lower().strip()
-            prior_suppliers = {(p.supplier_name or "").lower().strip() for p in prior}
+            # Canonical keys (Samuel recon131): an alias of an existing supplier
+            # is NOT a new competitive supplier (no BLS-vs-Balkan false alert).
+            latest_supplier = _supplier_key(latest.supplier_name)
+            prior_suppliers = {_supplier_key(p.supplier_name) for p in prior}
             if latest_supplier and latest_supplier not in prior_suppliers:
                 # Competitive if within 5% of the prior best
                 if cur_price <= best_prior_price * 1.05:
@@ -267,7 +285,7 @@ def list_alerts(
 
         # Deduplicate: same peer group + supplier + alert type → collapse to
         # the newest event (the sort at the end promotes the latest).
-        dedup_key = (k, (latest.supplier_name or "").lower().strip(), alert_type)
+        dedup_key = (k, _supplier_key(latest.supplier_name), alert_type)
         if dedup_key in seen:
             continue
         seen.add(dedup_key)

@@ -186,91 +186,18 @@ def _is_unidentified_supplier(row) -> bool:
     return str(sn).strip().lower() in _UNIDENTIFIED_SUPPLIER_SENTINELS
 
 
-# recon128 (Samuel 2026-12-15 pt3): supplier-identity normalization.
-# One seller quoting under two names inflated the "cross-supplier" comparison —
-# "BLS" and "Balkan Luxury Supply Ltd." are the same house (53 of BLS's 54 EANs
-# are also Balkan's), so 52 of the 164 best-price groups were really a single
-# supplier under two labels. We collapse KNOWN aliases to one canonical identity
-# for the supplier COUNT (which drives the 2+-supplier comparison gate) and for
-# the displayed best_supplier, without touching peer grouping or the stored
-# rows. Only evidence-backed merges are listed here; name-only look-alikes
-# (FBC Trades / FBC Trades India, Elixe Market / Elixemarket — no shared EANs)
-# are left out until Samuel confirms them.
-_SUPPLIER_ALIASES = {
-    "bls": "Balkan Luxury Supply Ltd.",
-    "balkan luxury supply ltd.": "Balkan Luxury Supply Ltd.",
-    "balkan luxury supply ltd": "Balkan Luxury Supply Ltd.",
-}
-
-
-def _canonical_supplier(name):
-    """Fold a supplier label to its canonical identity for counting/display.
-    Unknown names pass through unchanged (trimmed)."""
-    s = (name or "").strip()
-    return _SUPPLIER_ALIASES.get(s.lower(), s)
-
-
-def _row_flags(row) -> list:
-    """error_flags is a JSON-string column; return it as a list of strings."""
-    import json as _json
-    ef = getattr(row, "error_flags", None)
-    if isinstance(ef, str):
-        try:
-            ef = _json.loads(ef)
-        except (ValueError, TypeError):
-            return []
-    return [f for f in (ef or []) if isinstance(f, str)]
-
-
-# recon126 (Samuel 2026-12-15 pt1): price-basis root-cause guard.
-# The extractor defaults an UNLABELLED price to per-case and then derives a
-# per-bottle price by dividing by the pack (error flag "price_per_unit
-# calculated from price_per_case / units_per_case"). When the source figure was
-# really a per-BOTTLE price mislabelled as a case price, that division
-# understates the unit price by exactly the pack factor — Clase Azul Reposado
-# quoted "€121" (a bottle price) became €121/6 = €20.17 and won the headline,
-# while the SAME SKU from other sellers sat at ~€128. We detect this WITHOUT any
-# fixed price threshold or bottle-size gate (the retired ≥500 ml / €2.50 floor
-# missed 50 ml minis and premium bottles alike): a DERIVED per-unit that is
-# ~1/pack of what the same SKU costs from OTHER suppliers is a basis error. This
-# needs peer context, so it runs at peer-group assembly, not in the per-file
-# field check. Verified on live data 2026-12-15: catches the Clase Azul €20.17
-# row (and the 7 cheap Metaxa/Jägermeister/Malibu rows) with zero false
-# positives across the 40 legitimately-derived rows (Grey Goose, Dom Pérignon,
-# Hennessy, Patrón …) whose per-unit agrees with their peers.
-_DERIVED_PRICE_FLAG = "calculated from price_per_case"
-
-
-def _basis_error_uids(pg_rows) -> set:
-    """UIDs in one peer group whose DERIVED per-unit price is ~1/pack of the
-    group consensus — a per-bottle price mis-divided as if per-case. Returns an
-    empty set when there is no peer to compare against."""
-    priced = [r for r in pg_rows
-              if isinstance(getattr(r, "price_per_unit_eur", None), (int, float))
-              and r.price_per_unit_eur > 0]
-    if len(priced) < 2:
-        return set()
-    suspects = set()
-    for r in priced:
-        try:
-            upc = float(r.units_per_case) if r.units_per_case is not None else None
-        except (TypeError, ValueError):
-            upc = None
-        if not upc or upc <= 1:
-            continue
-        if not any(_DERIVED_PRICE_FLAG in f for f in _row_flags(r)):
-            continue
-        others = sorted(p.price_per_unit_eur for p in priced if p is not r)
-        if not others:
-            continue
-        n = len(others)
-        omed = (others[n // 2] if n % 2
-                else (others[n // 2 - 1] + others[n // 2]) / 2.0)
-        ratio = omed / r.price_per_unit_eur if r.price_per_unit_eur else 0
-        # ratio ≈ pack size ⇒ this row's "case price" was really a bottle price.
-        if abs(ratio - upc) <= max(0.5, upc * 0.15):
-            suspects.add(r.uid)
-    return suspects
+# recon128/126/127 supplier-identity fold + price-basis guard — now CENTRALISED
+# in core/eligibility.py (Samuel recon131: "centralisation of commercial
+# validation rules") so Best Prices, Alerts and benchmarks share one definition.
+# Imported under the existing private names so the rest of this module is
+# unchanged. See core/eligibility.py for the full rationale.
+from core.eligibility import (  # noqa: E402
+    SUPPLIER_ALIASES as _SUPPLIER_ALIASES,
+    canonical_supplier as _canonical_supplier,
+    row_flags as _row_flags,
+    DERIVED_PRICE_FLAG as _DERIVED_PRICE_FLAG,
+    basis_error_uids as _basis_error_uids,
+)
 
 
 @router.get("/benchmarks")
