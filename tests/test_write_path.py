@@ -206,7 +206,8 @@ class TestServerSideFilters:
     def _recs(self, db, **kw):
         from fastapi import Response
         base = dict(response=Response(), skip=0, limit=100, source_file_id=None, search=None, category=None,
-                    sub_category=None, category_slug=None, custom_status=None, supplier=None, sort=None, db=db)
+                    sub_category=None, category_slug=None, custom_status=None, supplier=None,
+                    source_channel=None, sort=None, db=db)
         base.update(kw)
         return asyncio.run(get_records(**base))
 
@@ -369,7 +370,7 @@ def _records(db, search=None, category_slug=None, sort=None):
         response=Response(),
         skip=0, limit=100, source_file_id=None, search=search, category=None,
         sub_category=None, category_slug=category_slug,
-        custom_status=None, supplier=None, sort=sort, db=db))
+        custom_status=None, supplier=None, source_channel=None, sort=sort, db=db))
 
 
 class TestSearchTokens:
@@ -825,7 +826,17 @@ class TestCustomsStatusPeerSplit:
 class TestEanRepairDoesNotInventData:
     """Samuel case-school B15: an invalid 13-digit EAN whose first 12 digits
     happen to form a check-valid UPC-A must NOT be silently repaired to the
-    shorter code (would invent a different product). Must be nulled + REVIEW."""
+    shorter code (that would invent a different product). It must be nulled so
+    the bad barcode never drives SKU identity, with the raw code preserved in a
+    visible flag.
+
+    The barcode flag is INFORMATIONAL, not a review item: commit 0604fa2
+    (2026-11-13, "stop over-flagging review") made "ean_code invalid" a handled
+    INFO note — the nulling is deterministic and the raw code stays visible on
+    the dashboard, so it no longer forces needs_manual_review. That INFO
+    classification is mirrored in api.admin.INFO_PATTERNS and
+    dashboard.html INFO_FLAG_PREFIXES. This test asserts that intended
+    behaviour (null + visible INFO flag, no forced review)."""
 
     def test_invalid_13digit_not_repaired_to_upca(self):
         from core.openai_client import clean_product_data, _repair_ean
@@ -836,9 +847,12 @@ class TestEanRepairDoesNotInventData:
         r = clean_product_data({"brand": "QA", "product_name": "X",
                                 "ean_code": "2901234500153", "price_per_unit": 1.0,
                                 "currency": "EUR"})
+        # The bad barcode is nulled (never used in identity) and preserved in a
+        # visible flag — the safety property Samuel's case was protecting.
         assert r["ean_code"] is None
-        assert r["needs_manual_review"] is True
         assert any("ean_code invalid" in f for f in r["error_flags"])
+        # Handled INFO note, not a human-review item (see class docstring).
+        assert r["needs_manual_review"] is False
 
 
 class TestZeroPriceRetained:

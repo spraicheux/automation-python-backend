@@ -52,7 +52,13 @@ def test_extract_offer_chunks_concurrent_order_preserved():
     assert names == sorted(names), f"chunk order not preserved: {names}"
 
 
-def test_extract_from_file_xlsx_batches_concurrent_order_preserved(tmp_path):
+def test_extract_from_file_xlsx_structured_order_preserved(tmp_path):
+    """A structured .xlsx is read DETERMINISTICALLY (core.xlsx_structured), not
+    through the LLM batch path, so order-preservation and completeness are a
+    property of the reader, not of concurrency. Every input row must come out
+    exactly once, in input order, with ZERO OpenAI calls. (The LLM-batched
+    concurrent-ordering guarantee for the free-text/PDF fallbacks is covered by
+    test_extract_offer_chunks_* and test_extract_from_file_pdf_pages_*.)"""
     import openpyxl
     p = tmp_path / "offer.xlsx"
     wb = openpyxl.Workbook(); ws = wb.active
@@ -61,27 +67,28 @@ def test_extract_from_file_xlsx_batches_concurrent_order_preserved(tmp_path):
         ws.append([f"Brand{i}", f"Vodka{i}", 700, 6, 10.0 + i, "EUR"])
     wb.save(p)
 
+    # The deterministic reader must NOT touch OpenAI. If it ever does, this
+    # mock makes the call count visible so the test fails loudly rather than
+    # silently falling back to the (billed) LLM path.
+    calls = {"n": 0}
     def fake(**k):
-        user = k["messages"][-1]["content"]
-        mb = re.search(r"EXCEL DATA BATCH \((\d+)-(\d+) of", user)
-        mn = re.search(r"Extract EXACTLY (\d+) products", user)
-        if mb and mn:
-            start, n = int(mb.group(1)), int(mn.group(1))
-            return _resp(json.dumps({"products": [{
-                "product_name": f"R{start:04d}_{j}", "brand": "Absolut",
-                "unit_volume_ml": 700, "units_per_case": 6,
-                "price_per_unit": 10.0, "currency": "EUR",
-                "category_slug": "wines_spirits"} for j in range(n)]}))
+        calls["n"] += 1
         return _resp(json.dumps({"products": []}))
 
     oc.client.chat.completions.create = AsyncMock(side_effect=fake)
     out = asyncio.run(oc.extract_from_file(
         str(p), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
-    tags = [int(re.match(r"R(\d+)_", p.get("product_name", "R0000_")).group(1))
-            for p in out["products"] if str(p.get("product_name", "")).startswith("R")]
-    assert tags, "no products extracted"
-    assert tags == sorted(tags), f"xlsx batch order not preserved: {tags}"
-    assert len(out["products"]) >= 18, f"too few products: {len(out['products'])}"
+
+    assert calls["n"] == 0, f"structured xlsx must not call OpenAI (made {calls['n']} calls)"
+    assert out.get("source_type") == "excel_structured", out.get("source_type")
+
+    # Every row out exactly once, in input order (Vodka0 … Vodka23).
+    idx = [int(re.match(r"Vodka(\d+)$", str(pr.get("product_name", ""))).group(1))
+           for pr in out["products"]
+           if re.match(r"Vodka(\d+)$", str(pr.get("product_name", "")))]
+    assert idx, "no products extracted"
+    assert idx == list(range(24)), f"xlsx row order/completeness not preserved: {idx}"
+    assert len(out["products"]) == 24, f"expected 24 rows, got {len(out['products'])}"
 
 
 def test_credit_error_propagates_not_swallowed():
