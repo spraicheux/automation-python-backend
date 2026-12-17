@@ -116,6 +116,27 @@ def test_pdf_with_text_offers_and_image_flags_completeness(tmp_path):
     assert "complete" in out["completeness_note"].lower()
 
 
+def test_ocr_runs_first_and_skips_llm(tmp_path, monkeypatch):
+    """Samuel round-10/11 — for an image-table PDF with no text offer lines,
+    local OCR runs FIRST and the LLM is skipped entirely (so it works even when
+    the OpenAI account is out of credits). The OCR function is mocked so this is
+    CI-safe without Tesseract."""
+    import core.local_ocr as lo
+    monkeypatch.setattr(lo, "extract_offers_from_pdf_images", lambda p: [
+        {"product_name": "Licor 43 Chocolate", "product_reference": "2.8743",
+         "price_per_unit": 7.5, "currency": "EUR", "needs_manual_review": True,
+         "error_flags": ["extracted by local OCR from an image table — verify"]}])
+    # LLM must NOT be called on the OCR-first path.
+    oc.client.chat.completions.create = AsyncMock(
+        side_effect=AssertionError("LLM must not be called when OCR runs first"))
+    out = asyncio.run(oc.extract_from_file(
+        _write_pdf(tmp_path, with_image=True), "application/pdf"))
+    assert out.get("extraction_method") == "local_ocr_image_table", out
+    assert len(out.get("products") or []) == 1
+    assert out["products"][0]["needs_manual_review"] is True
+    assert out["products"][0]["product_reference"] == "2.8743"
+
+
 def test_pdf_truly_empty_not_flagged(tmp_path):
     # No text offers AND no embedded images → genuinely empty, not a review item.
     oc.client.chat.completions.create = AsyncMock(

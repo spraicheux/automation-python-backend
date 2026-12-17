@@ -3592,6 +3592,46 @@ async def extract_from_file(file_path: str, content_type: str) -> Dict[str, Any]
 
                 all_pdf_products = []
 
+                # ── Local OCR FIRST for an image-table PDF (Samuel round-10 §2:
+                # "local OCR first, AI vision only as fallback"). When the text
+                # layer carries NO priced/barcoded offer lines yet a table-sized
+                # image is present, the offers live inside the image — read them
+                # locally ($0) and SKIP the LLM entirely. This also fixes what the
+                # live test exposed: with the OpenAI account out of credits the LLM
+                # batch raised and parked the job as 'no_credits' BEFORE the old
+                # post-LLM OCR fallback could run. Falls through to the LLM only
+                # when local OCR yields nothing.
+                import re as _re_ocr
+                _pre_text = "\n".join(pt for _, pt in pages_text)
+                _text_offer_lines = len(_re_ocr.findall(r"\d{8,14}\s+[\d.]+", _pre_text))
+                if _embedded_image_count > 0 and _text_offer_lines == 0:
+                    try:
+                        from core.local_ocr import extract_offers_from_pdf_images
+                        _ocr_first = extract_offers_from_pdf_images(file_path)
+                    except Exception as _oe:
+                        logger.warning(f"[extract_from_file] OCR-first attempt failed: {_oe}")
+                        _ocr_first = []
+                    if _ocr_first:
+                        _cleaned = []
+                        for _p in _ocr_first:
+                            try:
+                                _c = clean_product_data(_p)
+                            except Exception:
+                                _c = _p
+                            _c['_structured_row'] = True
+                            _c['needs_manual_review'] = True   # OCR-derived → always review
+                            _cleaned.append(_c)
+                        logger.info(f"[extract_from_file] LOCAL OCR (first) recovered "
+                                    f"{len(_cleaned)} offer(s) from image table(s) — LLM skipped")
+                        return {
+                            'products': _cleaned,
+                            'total_products': len(_cleaned),
+                            'file_type': 'pdf',
+                            'source_text': _pre_text,
+                            'source_row_estimate': len(_cleaned),
+                            'extraction_method': 'local_ocr_image_table',
+                        }
+
                 # ── Parallelize the per-page OpenAI calls (bounded). Build every
                 # page's prompt first, fire the main calls concurrently, then run
                 # the EXISTING per-page processing below completely unchanged.
