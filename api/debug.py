@@ -609,6 +609,28 @@ async def debug_all_jobs():
     }
 
 
+@router.get("/debug/ocr-status")
+async def debug_ocr_status():
+    """Is local OCR active on this host? Reports whether the Tesseract binary and
+    its Python helpers are available (Samuel round-11 — to confirm the host
+    activation)."""
+    import shutil
+    import subprocess
+    try:
+        from core.local_ocr import tesseract_available
+        available = tesseract_available()
+    except Exception as e:
+        return {"tesseract_available": False, "error": str(e)[:200]}
+    version = None
+    if shutil.which("tesseract"):
+        try:
+            version = subprocess.run(["tesseract", "--version"], capture_output=True,
+                                     text=True, timeout=5).stdout.splitlines()[0]
+        except Exception:
+            version = "present"
+    return {"tesseract_available": available, "version": version}
+
+
 def _mask(value: str, keep: int = 6) -> str:
     if not value:
         return None

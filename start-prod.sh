@@ -12,6 +12,23 @@
 
 set -u
 
+# ── Local OCR activation (Samuel round-11) ──────────────────────────────────
+# Ensure the Tesseract binary is present so image-table PDFs can be read locally
+# at $0 (no AI). BEST-EFFORT and BOUNDED: the install is time-limited and every
+# failure is swallowed, so a missing network, an apt lock, or no root can NEVER
+# delay or block the container boot — the app still starts and local OCR simply
+# stays dormant (core.local_ocr is a no-op without the binary). To disable the
+# install, set INSTALL_TESSERACT=0 as an app setting.
+if [ "${INSTALL_TESSERACT:-1}" = "1" ] && ! command -v tesseract >/dev/null 2>&1; then
+  echo "[start-prod] installing tesseract-ocr (best-effort, bounded)..."
+  timeout 180 bash -c 'apt-get update -y && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng' >/dev/null 2>&1 || true
+fi
+if command -v tesseract >/dev/null 2>&1; then
+  echo "[start-prod] tesseract OK: $(tesseract --version 2>&1 | head -1)"
+else
+  echo "[start-prod] tesseract NOT available — local OCR dormant"
+fi
+
 # ── Supervised Celery worker (background) ───────────────────────────────────
 # Pool + concurrency are env-driven so a server upgrade (Samuel 2026-12-07: B3,
 # 4 parallel imports) is an Azure app-setting flip, not a code change. Defaults
