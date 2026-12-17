@@ -153,6 +153,25 @@ def test_generic_name_header_does_not_hijack(tmp_path):
     assert _match_header(_norm("Supplier name")) == "supplier_name"
 
 
+def test_two_row_merged_header(tmp_path):
+    """Samuel round-11 — PRICELIST OFFERS: a header split across two rows
+    (Case/Bottle + Price, Available + T2/T1, Ex Bonded + Warehouse). The merge is
+    authoritative: the bare 'Euro' column must NOT keep the per-bottle price."""
+    path = _ws(tmp_path, [
+        ["Product", "content", "alc.vol", "Euro", "Case", "Bottle", "Available", "Ex Bonded"],
+        ["", "", "", "", "Price", "Price", "T2/T1", "Warehouse"],
+        ["Aalborg Taffel Akvavit", 70, 45, "Euro", 31.5, 5.25, "stock/T2", "Loendersloot"],
+        ["Aberfeldy 12y", 70, 40, "Euro", 111, 18.5, "stock/T2", "Loendersloot"],
+    ])
+    prods = extract_structured_products(path) or []
+    assert len(prods) == 2, prods
+    a = _one(prods, "Aalborg")
+    assert a.get("price_per_case") == 31.5
+    assert a.get("price_per_unit") == 5.25          # from the Bottle/Price column, not "Euro"
+    assert (a.get("custom_status") or "").upper().find("T2") >= 0
+    assert "Loendersloot" in (a.get("location") or "")
+
+
 def test_exw_text_column_stays_location(tmp_path):
     """Control — an 'EXW' column of LOCATION codes ('NL') is NOT a price. With no
     other price column the sheet is correctly left to the AI path, never hijacked

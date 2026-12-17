@@ -171,6 +171,7 @@ _FIELD_SYNONYMS: Dict[str, str] = {
     "line description": "product_name", "article": "product_name",
     "size": "_size", "volume": "_size", "format": "_size", "capacity": "_size",
     "net contents": "_size", "net content": "_size",  # Drinks price list (§6)
+    "content": "_size",  # PRICELIST OFFERS "content" column = bottle size (cl)
     # ABV synonyms seen in the 98-file sample (Samuel 2026-12-15). Safe general
     # aliases — they do not, on their own, push a sheet past the structured-reader
     # threshold, so a file the LLM should keep is never hijacked.
@@ -266,6 +267,19 @@ _BUYER_INPUT_RE = re.compile(r"\byour\b|\btarget\s+price\b|\bto\s+order\b|\bbid\
 # the token-subset fallback, where they would hijack unrelated "* name / vol /
 # code" headers (Samuel round-11, Special Offers).
 _GENERIC_EXACT_ONLY = {"name", "vol", "code"}
+
+# Two-row MERGED headers: a (header-row label, next-row sub-label) pair → field.
+# Some suppliers split the header across two rows (PREMIUM BRANDS "PRICELIST
+# OFFERS": row1 Case/Bottle/Available/Ex Bonded/Bottle, row2 Price/Price/T2-T1/
+# Warehouse/Barcode). The pairs are specific enough that they never fire on an
+# ordinary single-row header, whose row+1 is data (Samuel round-11).
+_TWO_ROW_HEADER = {
+    ("case", "price"): "price_per_case",
+    ("bottle", "price"): "price_per_unit",
+    ("available", "t2 t1"): "custom_status",
+    ("ex bonded", "warehouse"): "location",
+    ("bottle", "barcode"): "ean_code",
+}
 
 # Fields that identify a quantity/stock figure, for the strong-4 gate below.
 _QTY_FIELDS = {"_quantity", "_qty_bottles", "quantity_unit"}
@@ -395,6 +409,22 @@ def _detect_header_row(ws, scan: int = 12,
             if _BUYER_INPUT_RE.search(_norm(ws.cell(row=r, column=_c).value)):
                 del colmap[_c]
         seen_fields = set(colmap.values())
+
+        # Two-row MERGED header: resolve columns whose meaning is split across this
+        # row and the next (Case/Bottle + Price, Available + T2/T1, Ex Bonded +
+        # Warehouse, Bottle + Barcode — the PREMIUM BRANDS PRICELIST OFFERS
+        # dialect). AUTHORITATIVE: the matched field is assigned to THIS column and
+        # stripped from any other column that grabbed it (so a bare "Euro" column
+        # cannot keep price_per_unit when a real "Bottle/Price" column exists).
+        if r < (ws.max_row or r):
+            for _c in range(1, (ws.max_column or 1) + 1):
+                _f2 = _TWO_ROW_HEADER.get(
+                    (_norm(ws.cell(row=r, column=_c).value),
+                     _norm(ws.cell(row=r + 1, column=_c).value)))
+                if _f2:
+                    colmap = {cc: ff for cc, ff in colmap.items() if ff != _f2 or cc == _c}
+                    colmap[_c] = _f2
+            seen_fields = set(colmap.values())
 
         # A bare incoterm-literal column ("EXW", "FCA") whose DATA cells are
         # numeric is an ex-works unit PRICE, not a location header — map it to
