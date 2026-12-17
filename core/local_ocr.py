@@ -18,6 +18,7 @@ Approach (validated on the two real files, Samuel round-10):
     so nothing from here enters Best Prices/Alerts until a human confirms it.
 """
 import io
+import os
 import re
 import shutil
 import logging
@@ -25,6 +26,27 @@ import logging
 logger = logging.getLogger(__name__)
 
 _MIN_TABLE_IMAGE_AREA = 100_000           # ignore logos / icons (round-9 §3)
+# Safety bounds for the single-core prod worker (recon146 — the live test showed
+# an unbounded Tesseract call can peg/stall the only worker). Cap the raster the
+# OCR sees, and hard-stop any pass that runs too long. All overridable via env.
+_MAX_OCR_DIM = int(os.getenv("LOCAL_OCR_MAX_DIM", "2600"))   # longest side, px
+_OCR_TIMEOUT = int(os.getenv("LOCAL_OCR_TIMEOUT", "30"))     # per OCR pass, seconds
+
+
+def _enabled() -> bool:
+    """Kill-switch so OCR can be turned off on the host via App Service config
+    (LOCAL_OCR_ENABLED=0) without a redeploy."""
+    return os.getenv("LOCAL_OCR_ENABLED", "1") != "0"
+
+
+def _fit(im):
+    """Downscale so the longest side <= _MAX_OCR_DIM. Tesseract gains nothing from
+    an oversized raster and it pegs CPU / risks OOM on a small host."""
+    longest = max(im.width, im.height)
+    if longest > _MAX_OCR_DIM:
+        f = _MAX_OCR_DIM / float(longest)
+        im = im.resize((max(1, int(im.width * f)), max(1, int(im.height * f))))
+    return im
 # A price with two decimals, tolerant of an OCR gap ("297. 44"); NOT followed by
 # a volume unit so "0,75L" is never read as a price.
 _PRICE = re.compile(r"(\d{1,4})[.,]\s?(\d{2})(?!\d)(?!\s?(?:l|cl|ml|litro|litros)\b)", re.IGNORECASE)
@@ -34,7 +56,9 @@ _HEADER_HINT = re.compile(r"\b(product|description|price|euro|bottles|popis|qty|
 
 
 def tesseract_available() -> bool:
-    """True only when local OCR can actually run (binary + python helpers)."""
+    """True only when local OCR can actually run (enabled + binary + helpers)."""
+    if not _enabled():
+        return False
     if not shutil.which("tesseract"):
         return False
     try:
@@ -73,10 +97,16 @@ def _ocr(image, border=0, scale=1.0):
     from PIL import ImageOps
     im = image
     if scale != 1.0:
-        im = im.resize((int(im.width * scale), int(im.height * scale)))
+        im = im.resize((max(1, int(im.width * scale)), max(1, int(im.height * scale))))
+    im = _fit(im)                     # hard size cap AFTER any upscale (CPU/RAM guard)
     if border:
         im = ImageOps.expand(im, border=border, fill="white")
-    return pytesseract.image_to_string(im, lang="eng", config="--psm 4")
+    try:
+        return pytesseract.image_to_string(im, lang="eng", config="--psm 4",
+                                           timeout=_OCR_TIMEOUT)
+    except Exception as e:            # timeout / tesseract error → this pass yields nothing
+        logger.warning(f"[local_ocr] OCR pass timed out/failed ({_OCR_TIMEOUT}s cap): {e}")
+        return ""
 
 
 def _best_text(image):
