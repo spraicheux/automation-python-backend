@@ -694,11 +694,21 @@ _CUR_WORDS = {
 _CUR_RE = re.compile(
     r'(hk\$|us\$|€|£|\$|¥|\b(?:eur|euro|usd|gbp|hkd|chf|sgd|aed|jpy|cny|rmb|'
     r'cad|aud|nzd|sek|dkk|nok|pln|zar)\b)', re.IGNORECASE)
-# A number tied to an explicit per-unit basis: "534.00/case", "89 per bottle".
+# A number tied to an explicit basis: "534.00/case", "89 per bottle",
+# "GBP 6.80 per candle", "USD 1.35 per bar", "$29 each". The per-unit noun
+# list is deliberately broad (the sale unit varies by product — bottles,
+# candles, soap bars, jars, testers, …); anything NOT in _CASE_WORDS below is
+# treated as a per-UNIT price. "each"/"ea" is a per-unit basis on its own, with
+# no "/" or "per" separator ("$29 each"). A genuinely unstated basis (a bare
+# number with no basis word anywhere) is handled separately and never guessed.
 _BASIS_PRICE_RE = re.compile(
-    r'(\d[\d,]*(?:\.\d+)?)\s*(?:/|per)\s*'
-    r'(case|cases|cs|carton|cartons|ctn|bottle|bottles|btl|unit|units|'
-    r'piece|pieces|pcs|pc|each|can|cans|keg|kegs|set|sets)\b', re.IGNORECASE)
+    r'(\d[\d,]*(?:\.\d+)?)\s*'
+    r'(?:(?:/|per)\s*'
+    r'(case|cases|cs|carton|cartons|ctn|bottle|bottles|btl|btls|unit|units|'
+    r'piece|pieces|pcs|pc|can|cans|keg|kegs|set|sets|bar|bars|candle|candles|'
+    r'jar|jars|tin|tins|tube|tubes|pouch|pouches|sachet|sachets|tester|testers|'
+    r'vial|vials|flacon|flacons|each|ea)\b'
+    r'|(each|ea)\b)', re.IGNORECASE)
 _BARE_NUM_RE = re.compile(r'(\d[\d,]*(?:\.\d+)?)')
 # A cell that deliberately withholds the basis ("basis not stated", "per bottle
 # or per case?") — never guess a basis; retain the amount as-quoted + review.
@@ -773,7 +783,9 @@ def _parse_price_cell(val: Any) -> Dict[str, Any]:
             continue
         if amb:
             out["basis_ambiguous"] = True
-        if m.group(2).lower() in _CASE_WORDS:
+        # group(2) = unit after "/"|"per"; group(3) = bare "each"/"ea".
+        unit = (m.group(2) or m.group(3) or "").lower()
+        if unit in _CASE_WORDS:
             out["price_per_case"] = out["price_per_case"] or num
         else:
             out["price_per_unit"] = out["price_per_unit"] or num
@@ -920,6 +932,29 @@ def _parse_quantity_cell(val: Any) -> Tuple[Optional[float], Optional[str]]:
         return (_num_thousands(m.group(1)), (m.group(2) or "").strip().lower() or None)
     num, unit = _split_num_unit(outside)
     return (num, unit)
+
+
+def _unit_from_header(header: Any) -> Optional[str]:
+    """The stock unit named in a quantity COLUMN HEADER ("Quantity (bottles)",
+    "Bottles", "Stock in btl", "No. of bottles", "Qty – cases"). Used as the
+    fallback unit for a bare numeric quantity cell that states no unit of its
+    own, so a bottle count under a bottle header is stored in quantity_bottles,
+    NOT defaulted to cases (Samuel round-7 §4: the Stock report Spirits sheet
+    states quantities in bottles — 1,128 bottles of Absolut 1L — yet 51 rows
+    were stored as cases). Returns None when the header names no unit, so a
+    plain "Quantity"/"Stock" header keeps the documented cases default."""
+    h = _norm(header)
+    if not h:
+        return None
+    if re.search(r'\b(bottles?|btls?|units?|pieces?|pcs?|pc)\b', h):
+        return "bottles"
+    if re.search(r'\b(pallets?|plt|pll)\b', h):
+        return "pallets"
+    if re.search(r'\b(ftl|trucks?|loads?)\b', h):
+        return "ftl"
+    if re.search(r'\b(cases?|cs|cartons?|ctn)\b', h):
+        return "cases"
+    return None
 
 
 def _assign_quantity(prod: Dict[str, Any], qty: Optional[float], unit: Optional[str]) -> None:
@@ -1302,6 +1337,16 @@ def extract_structured_products(file_path: str,
                             qty_unit = _qu
                     elif _qu and not qty_unit:
                         qty_unit = _qu
+                    # The cell stated no unit of its own → fall back to the unit
+                    # named in the COLUMN HEADER ("Bottles", "Quantity (bottles)",
+                    # "Stock in btl"), so a bare count under a bottle header is a
+                    # bottle count, never defaulted to cases (Samuel round-7 §4).
+                    # A plain "Quantity"/"Stock" header names no unit → None →
+                    # the documented cases default is unchanged.
+                    if not qty_unit:
+                        _hu = _unit_from_header(ws.cell(row=header_row, column=col).value)
+                        if _hu:
+                            qty_unit = _hu
                 elif field == "_qty_bottles":
                     # Stock stated in BOTTLES ("Q in btls" = 432) — keep it in the
                     # bottle unit, never as cases (comma = thousands: "1,440").

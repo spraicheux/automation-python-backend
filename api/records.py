@@ -316,7 +316,7 @@ async def get_benchmarks(
             range_name=getattr(r, 'range_name', None),
             custom_status=getattr(r, 'custom_status', None),
         )
-        entry = peers.setdefault(key, {"samples": [], "all_qualified": True, "_seen": set()})
+        entry = peers.setdefault(key, {"samples": [], "all_qualified": True, "_seen": set(), "_rows": []})
         # Effective date = offer_date, else created_at (same coalesce used by the
         # window cutoff above). Carried per observation so the frontend can build
         # a DATE-AWARE prior history for each offer.
@@ -346,10 +346,23 @@ async def get_benchmarks(
         entry["_seen"].add(_dk)
         entry["samples"].append(
             (r.price_per_unit_eur, r.uid, _eff_dt.isoformat() if _eff_dt else None))
+        # Keep the row objects so the basis-error guard (below) can compare each
+        # row's derived per-unit price against its peers in this group.
+        entry["_rows"].append(r)
 
     out = {}
     for k, v in peers.items():
-        samples = v["samples"]
+        # Exclude basis-error rows (a per-bottle price mis-divided as if
+        # per-case — e.g. Clase Azul €20.17 sitting against a genuine €128 peer)
+        # from the historical low / average / sample count, the SAME commercial
+        # eligibility guard Best Prices and Alerts apply
+        # (core.eligibility.basis_error_uids). Without this the benchmark low/avg
+        # disagreed with Best Prices and Alerts — €20.17 low and a €74.085 avg on
+        # a €128 reference (Samuel round-7 §2). The flagged row still appears in
+        # All Offers with its REVIEW badge; it simply cannot set a trusted
+        # historical benchmark.
+        _basis_bad = _basis_error_uids(v["_rows"])
+        samples = [s for s in v["samples"] if s[1] not in _basis_bad]
         if not samples:
             continue
         # Sort ascending so [0] is the group min and [1] is the second-lowest

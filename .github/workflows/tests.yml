@@ -34,19 +34,10 @@ jobs:
           # is a placeholder so module import (and test collection) succeeds.
           OPENAI_API_KEY: sk-test-not-used-in-unit-tests
         run: |
-          pytest tests/test_normalization.py \
-                 tests/test_categories.py \
-                 tests/test_extraction_helpers.py \
-                 tests/test_quantity_integrity.py \
-                 tests/test_backfill_idempotence.py \
-                 tests/test_ean_peer_exclusion.py \
-                 tests/test_alert_dedup.py \
-                 tests/test_alerts_eligibility_recon131.py \
-                 tests/test_write_path.py \
-                 tests/test_phase3_acceptance_v3.py \
-                 tests/test_phase3_acceptance_v4.py \
-                 tests/test_samuel_20261104.py \
-                 tests/test_native_ingestion.py \
-                 tests/test_extraction_parallel.py \
-                 tests/test_job_recovery.py \
-                 -v --tb=short
+          # Run the COMPLETE regression suite (every file under tests/), minus the
+          # integration cases that need a live deployed API — those are skipped by
+          # tests/conftest.py in this no-network/no-DB environment. Running the
+          # whole directory (rather than a hand-maintained file list) guarantees a
+          # newly added test file is always included in CI: the exact gap that let
+          # the recon90/recon91 price-basis regression slip through un-gated.
+          pytest tests/ -m "not integration" -v --tb=short

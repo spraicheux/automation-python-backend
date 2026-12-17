@@ -747,6 +747,32 @@ class TestBenchmarkExcludesReview:
         assert vals["samples"] == 1              # the review row is excluded entirely
 
 
+class TestBenchmarkExcludesBasisError:
+    """Samuel round-7 §2 — a basis-error row (a per-bottle price mis-divided as
+    if per-case: Clase Azul €20.17 sitting against a genuine €128 peer) must not
+    set the historical benchmark low or drag the average, exactly as Best Prices
+    and Alerts already exclude it. Before the fix the benchmark reported €20.17
+    low and a €74.085 average on a €128 reference."""
+
+    def test_basis_error_excluded_from_low_and_avg(self):
+        db = _session()
+        common = dict(brand="Clase Azul", product_name="Reposado",
+                      unit_volume_ml=750, units_per_case=6,
+                      ean_code="7506468200010", incoterm="EXW",
+                      location="Rotterdam", category_slug="wines_spirits",
+                      offer_date=datetime.utcnow() - timedelta(days=10))
+        _rec(db, uid="genuine", price_per_unit_eur=128.0, supplier_name="A", **common)
+        # 128 / 20.17 ≈ 6.35 ≈ units_per_case(6) → a per-case figure stored as if
+        # per-bottle; tagged with the derived-price flag Best Prices/Alerts key on.
+        _rec(db, uid="basis_err", price_per_unit_eur=20.17, supplier_name="B",
+             error_flags='["calculated from price_per_case"]', **common)
+        bm = asyncio.run(get_benchmarks(window="12M", db=db))
+        vals = next(iter(bm["peers"].values()))
+        assert vals["low_eur"] == 128.0          # not 20.17
+        assert vals["avg_eur"] == 128.0          # not 74.085
+        assert vals["samples"] == 1              # the basis-error row is excluded
+
+
 class TestOtherCategoryFilter:
     """REQ 04 — the 'Other' pill isolates offers with no trade category."""
 
