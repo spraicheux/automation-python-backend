@@ -2501,6 +2501,24 @@ async def extract_from_file(file_path: str, content_type: str) -> Dict[str, Any]
 
                     if file_ext == '.xlsm':
                         logger.info(f"[extract_from_file] Subtype: XLSM (Macro-Enabled Excel)")
+                    if file_ext == '.xls':
+                        # openpyxl cannot open the legacy .xls format. Convert to a
+                        # temp .xlsx (raw grid preserved — no header inference) via
+                        # pandas + xlrd so the deterministic reader can read it like
+                        # any other spreadsheet (Samuel round-11; e.g. the Hyveco
+                        # price list). Falls through to the LLM path if conversion
+                        # fails, so a .xls is never silently dropped.
+                        try:
+                            import tempfile as _tmpx
+                            _xls_df = pd.read_excel(file_path, engine='xlrd', header=None, dtype=object)
+                            _xls_tmp = _tmpx.NamedTemporaryFile(delete=False, suffix='.xlsx').name
+                            _xls_df.to_excel(_xls_tmp, index=False, header=False)
+                            logger.info(f"[extract_from_file] .xls → temp .xlsx "
+                                        f"({len(_xls_df)} rows) for structured read")
+                            file_path = _xls_tmp
+                            file_ext = '.xlsx'
+                        except Exception as _xe:
+                            logger.warning(f"[extract_from_file] .xls → xlsx conversion failed: {_xe}")
                 else:
                     logger.error(f"[extract_from_file] File does NOT exist at path: {file_path!r}")
                     return {"error": f"File not found: {file_path}"}
