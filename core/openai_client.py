@@ -2400,14 +2400,26 @@ def _flatten_workbook_text(file_path: str) -> str:
     return "\n".join(lines)
 
 
+# Minimum pixel area for an embedded image to count as a potential data TABLE
+# rather than a logo / signature / decorative icon. Calibrated on real files
+# (Samuel round-9 §3): the Alcodis / DP Moet table images are 1387x582, 1346x861,
+# 1010x266 (269k–1.16M px) while their logos are 48x48 and 300x96 (≤29k px). A
+# 100k-px floor (~316x316) cleanly separates the two, so an ordinary logo no
+# longer raises a completeness-review alert.
+_MIN_TABLE_IMAGE_AREA = 100_000
+
+
 def _pdf_embedded_image_count(pdf_reader) -> int:
-    """Count embedded raster images (image XObjects) across all pages WITHOUT
-    decoding them — fast, deterministic, no OpenAI. Used to tell a genuinely
-    empty PDF from one whose offers live in an embedded image / scanned table
-    that the text layer cannot see. The latter must be flagged 'completeness
-    unverified — needs review', never reported as containing no offers (Samuel
-    round-7 §3: Alcodis Special Offers.pdf and DP Moet old vintages.pdf carry 12
-    and 7 priced lines inside image tables, yet were classified as empty)."""
+    """Count SIGNIFICANT embedded raster images (image XObjects at least
+    _MIN_TABLE_IMAGE_AREA pixels) across all pages WITHOUT decoding them — fast,
+    deterministic, no OpenAI. Small logos / signatures / decorative icons are
+    ignored so they never raise a false 'needs review' (Samuel round-9 §3). Used
+    to tell a genuinely empty PDF from one whose offers live in an embedded image
+    / scanned table the text layer cannot see — the latter must be flagged
+    'completeness unverified', never reported as containing no offers (Samuel
+    round-7 §3: Alcodis and DP Moet carry 12 and 7 priced lines inside image
+    tables). An image with no readable /Width·/Height is counted (fail-safe:
+    better a spurious review than a silently dropped table)."""
     n = 0
     try:
         for page in pdf_reader.pages:
@@ -2419,7 +2431,16 @@ def _pdf_embedded_image_count(pdf_reader) -> int:
                 xobj = xobj.get_object()
                 for key in xobj:
                     try:
-                        if xobj[key].get_object().get("/Subtype") == "/Image":
+                        obj = xobj[key].get_object()
+                        if obj.get("/Subtype") != "/Image":
+                            continue
+                        w = obj.get("/Width")
+                        h = obj.get("/Height")
+                        try:
+                            area = int(w) * int(h)
+                        except (TypeError, ValueError):
+                            area = None   # unknown size → count it (fail-safe)
+                        if area is None or area >= _MIN_TABLE_IMAGE_AREA:
                             n += 1
                     except Exception:
                         continue

@@ -28,17 +28,19 @@ from pypdf.generic import (DictionaryObject, NameObject, NumberObject,  # noqa: 
 import core.openai_client as oc  # noqa: E402
 
 
-def _make_pdf_bytes(with_image: bool) -> bytes:
-    """A one-page PDF; optionally with a 1x1 embedded image XObject and no text."""
+def _make_pdf_bytes(with_image: bool, w_px: int = 400, h_px: int = 400) -> bytes:
+    """A one-page PDF; optionally with an embedded image XObject (default
+    400x400 = table-sized) and no text. Pass small dims (e.g. 48x48) to simulate
+    a decorative logo that must NOT trigger a completeness alert."""
     w = pypdf.PdfWriter()
     w.add_blank_page(width=200, height=200)
     if with_image:
         img = DecodedStreamObject()
-        img.set_data(b"\xff\x00\x00")               # 1x1 RGB pixel
+        img.set_data(b"\x00" * 16)
         img[NameObject("/Type")] = NameObject("/XObject")
         img[NameObject("/Subtype")] = NameObject("/Image")
-        img[NameObject("/Width")] = NumberObject(1)
-        img[NameObject("/Height")] = NumberObject(1)
+        img[NameObject("/Width")] = NumberObject(w_px)
+        img[NameObject("/Height")] = NumberObject(h_px)
         img[NameObject("/ColorSpace")] = NameObject("/DeviceRGB")
         img[NameObject("/BitsPerComponent")] = NumberObject(8)
         ref = w._add_object(img)
@@ -70,6 +72,17 @@ def test_embedded_image_count_detects_images(tmp_path):
     no_img = pypdf.PdfReader(_write_pdf(tmp_path, False))
     assert oc._pdf_embedded_image_count(with_img) >= 1
     assert oc._pdf_embedded_image_count(no_img) == 0
+
+
+def test_small_logo_not_counted(tmp_path):
+    """Samuel round-9 §3 — a decorative logo / signature (small image) must NOT
+    count as a data table, so it raises no false completeness-review alert."""
+    p = tmp_path / "logo.pdf"
+    p.write_bytes(_make_pdf_bytes(True, w_px=48, h_px=48))   # 2,304 px — a logo
+    assert oc._pdf_embedded_image_count(pypdf.PdfReader(str(p))) == 0
+    p2 = tmp_path / "table.pdf"
+    p2.write_bytes(_make_pdf_bytes(True, w_px=400, h_px=400))  # 160k px — a table
+    assert oc._pdf_embedded_image_count(pypdf.PdfReader(str(p2))) == 1
 
 
 def test_pdf_with_image_table_flags_completeness_unverified(tmp_path):
