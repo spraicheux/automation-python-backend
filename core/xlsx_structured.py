@@ -245,6 +245,18 @@ def _trim_location(value: str) -> str:
 # is the bare "Price" column resolved later against its "Price basis".
 _PRICE_FIELDS = {"price_per_unit", "price_per_case", "_price_value"}
 
+# BUYER-INPUT columns — the buyer's own fields on an order/quote template, not
+# supplier data ("Your Order Qty", "Your Target price?", "To order", "Bid").
+# They must never be read as a stock quantity or a price, and must not count
+# toward the structured-reader gate (Samuel round-11: Caudalie / ready-stock
+# loendersloot carry exactly such a column where the quantity would be).
+_BUYER_INPUT_RE = re.compile(r"\byour\b|\btarget\s+price\b|\bto\s+order\b|\bbid\b", re.IGNORECASE)
+
+# Fields that identify a quantity/stock figure, for the strong-4 gate below.
+_QTY_FIELDS = {"_quantity", "_qty_bottles", "quantity_unit"}
+# Fields that uniquely identify a SKU, for the strong-4 gate below.
+_ID_FIELDS = {"ean_code", "product_reference", "ean_case"}
+
 
 # A free-text "stock circular" dialect (Samuel 2026-11-26 Estuary EL-925 "Desk
 # parcels": Ticket · What is on the floor · Presentation · Warehouse tally ·
@@ -353,6 +365,15 @@ def _detect_header_row(ws, scan: int = 12,
             else:
                 colmap = {c: f for c, f in colmap.items() if f != "_item_ref"}
                 seen_fields.discard("_item_ref")
+        # Drop BUYER-INPUT columns ("Your Order Qty", "Your Target price?") — the
+        # buyer's own order-template fields, never supplier data. Removing them
+        # keeps them out of the field map AND out of the structure score, so a
+        # quote template is not mistaken for a priced stock list (Samuel §11).
+        for _c in list(colmap):
+            if _BUYER_INPUT_RE.search(_norm(ws.cell(row=r, column=_c).value)):
+                del colmap[_c]
+        seen_fields = set(colmap.values())
+
         # A bare incoterm-literal column ("EXW", "FCA") whose DATA cells are
         # numeric is an ex-works unit PRICE, not a location header — map it to
         # the bare-price field so the sheet reads deterministically (Samuel
@@ -387,9 +408,17 @@ def _detect_header_row(ws, scan: int = 12,
         score = len(seen_fields)
         has_product = "product_name" in seen_fields or "brand" in seen_fields
         has_price = bool(_PRICE_FIELDS & seen_fields)
+        has_id = bool(_ID_FIELDS & seen_fields)
+        has_qty = bool(_QTY_FIELDS & seen_fields)
+        # Accept a clean, strongly-structured 4-field table — a unique ID (EAN /
+        # reference) + product + price + quantity — even without a 5th column.
+        # That ID+qty combination is a strong signal a messy prose sheet lacks, so
+        # the LLM path is still never hijacked (Samuel round-11: BCG, MIX Spirits).
+        strong4 = has_id and has_qty and score >= 4
         # Require a product column, a price column, and enough total structure
-        # so we never hijack a messy/free-form sheet from the LLM path.
-        if has_product and has_price and score >= 5 and score > best_score:
+        # (>=5 fields, or the strong-4 ID+qty table) so we never hijack a
+        # messy/free-form sheet from the LLM path.
+        if has_product and has_price and (score >= 5 or strong4) and score > best_score:
             best = (r, colmap)
             best_score = score
     return best
@@ -1201,7 +1230,15 @@ def extract_structured_products(file_path: str,
         # none of its own.
         sheet_offer_date = _scan_header_offer_date(ws, header_row)
 
-        for r in range(header_row + 1, ws.max_row + 1):
+        # Cache the sheet dimensions ONCE. openpyxl recomputes ws.max_column /
+        # ws.max_row by scanning every cell on each access, so reading them inside
+        # the per-row loop was O(rows x cells) — ~6 minutes on the 61k-row
+        # Cosmetics stock sheet (Samuel round-11 performance pass). Hoisting them
+        # out makes the whole read linear.
+        _max_col = ws.max_column or 1
+        _max_row = ws.max_row or 1
+
+        for r in range(header_row + 1, _max_row + 1):
             prod: Dict[str, Any] = {}
             qty_val: Optional[float] = None
             qty_unit: Optional[str] = None
@@ -1225,10 +1262,8 @@ def extract_structured_products(file_path: str,
             # not map to a field (e.g. a free "Delivery / notes" cell). Used to
             # catch a price-basis ambiguity note that lives outside the price cell
             # (Samuel 2026-11-20: Larch Pier Plymouth).
-            row_text = " ".join(
-                str(ws.cell(row=r, column=c).value).strip()
-                for c in range(1, ws.max_column + 1)
-                if ws.cell(row=r, column=c).value not in (None, ""))
+            _row_vals = [ws.cell(row=r, column=c).value for c in range(1, _max_col + 1)]
+            row_text = " ".join(str(v).strip() for v in _row_vals if v not in (None, ""))
 
             for col, field in colmap.items():
                 cell = ws.cell(row=r, column=col)

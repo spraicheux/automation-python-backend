@@ -75,6 +75,33 @@ def test_exw_numeric_column_is_price(tmp_path):
     assert len(prods) == 2, prods
 
 
+def test_strong4_id_qty_price_product_is_deterministic(tmp_path):
+    """Samuel round-11 — a clean 4-column table (EAN + description + qty + price)
+    reads deterministically via the strong-4 gate (BCG / MIX Spirits)."""
+    path = _ws(tmp_path, [
+        ["EAN Code", "Description", "Qty", "Offer Price"],
+        ["5000289021234", "Tanqueray Gin 1L", 240, 18.0],
+        ["5010103915267", "Johnnie Walker Black 1L", 120, 22.5],
+    ])
+    wb = openpyxl.load_workbook(path, read_only=True)
+    assert _detect_header_row(wb.worksheets[0]) is not None
+    prods = extract_structured_products(path) or []
+    assert len(prods) == 2, prods
+
+
+def test_buyer_input_column_keeps_sheet_on_ai(tmp_path):
+    """Control — an order template whose only quantity is a BUYER column
+    ('Your Order Qty') must NOT be read as a priced stock list (Caudalie)."""
+    path = _ws(tmp_path, [
+        ["EAN", "Description", "Price", "Your Order Qty"],
+        ["3522930000000", "Caudalie Serum 30ml", 24.0, 0],
+        ["3522930000017", "Caudalie Cream 50ml", 29.0, 0],
+    ])
+    wb = openpyxl.load_workbook(path, read_only=True)
+    # buyer-input column dropped → only EAN+product+price = 3 fields → not enough
+    assert _detect_header_row(wb.worksheets[0]) is None
+
+
 def test_exw_text_column_stays_location(tmp_path):
     """Control — an 'EXW' column of LOCATION codes ('NL') is NOT a price. With no
     other price column the sheet is correctly left to the AI path, never hijacked
