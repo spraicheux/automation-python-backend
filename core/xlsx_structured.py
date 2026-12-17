@@ -201,7 +201,17 @@ _FIELD_SYNONYMS: Dict[str, str] = {
     "remarks": "notes",
     "supplier reference": "supplier_reference", "supplier ref": "supplier_reference",
     "reference": "supplier_reference", "product reference": "product_reference",
-    "sku": "product_reference",
+    # "SKU" is ambiguous: a reference when a real product column exists, but the
+    # product NAME when it is the only name-ish column (Samuel round-11, OFFER DAP
+    # Loendersloot — the SKU column holds "BALVENIE 12Y/O…"). Resolve like "Item".
+    "sku": "_item_ref",
+    # Recurring dialects (Samuel round-11): OFFER DAP "Quantity in Case" = pack
+    # size (NOT stock qty); Special Offers CODE/VOL/CASE SIZE/NAME/SPECIAL PRICES.
+    "quantity in case": "units_per_case", "qty in case": "units_per_case",
+    "quantity per case": "units_per_case",
+    "code": "product_reference", "vol": "_size", "case size": "units_per_case",
+    "name": "product_name",
+    "special prices": "_price_value", "special price": "_price_value",
 }
 
 # Headers we recognise but intentionally ignore (keeps the match score honest).
@@ -250,7 +260,12 @@ _PRICE_FIELDS = {"price_per_unit", "price_per_case", "_price_value"}
 # They must never be read as a stock quantity or a price, and must not count
 # toward the structured-reader gate (Samuel round-11: Caudalie / ready-stock
 # loendersloot carry exactly such a column where the quantity would be).
-_BUYER_INPUT_RE = re.compile(r"\byour\b|\btarget\s+price\b|\bto\s+order\b|\bbid\b", re.IGNORECASE)
+_BUYER_INPUT_RE = re.compile(r"\byour\b|\btarget\s+price\b|\bto\s+order\b|\bbid\b|\brequested\b", re.IGNORECASE)
+
+# Generic short synonym keys that map ONLY on an exact header match — never via
+# the token-subset fallback, where they would hijack unrelated "* name / vol /
+# code" headers (Samuel round-11, Special Offers).
+_GENERIC_EXACT_ONLY = {"name", "vol", "code"}
 
 # Fields that identify a quantity/stock figure, for the strong-4 gate below.
 _QTY_FIELDS = {"_quantity", "_qty_bottles", "quantity_unit"}
@@ -301,16 +316,23 @@ def _match_header(norm: str, extra: Optional[Dict[str, str]] = None) -> Optional
         # BOTTLES" and "PRICE EUR PER 6 BOTTLES" stored €120 as €120/bottle →
         # €720/case with no review flag). "per 6 bottles" = a case of 6; only a
         # SINGULAR "per bottle" / "/btl" (no count, no case word) is per-unit.
+        # A COUNT of bottles ≥ 2 ("per 6 bottles") is a case price; a count of
+        # exactly 1 ("Price for 1 btl") is PER-UNIT, so it must not be caught here
+        # (Samuel round-11, OFFER DAP Loendersloot).
         _case_phrase = bool(
             _toks & {"case", "cases", "cs", "carton", "cartons"}
-            or re.search(r"per\s+\d+\s*(?:btl|btls|bottle|bottles)", norm)
-            or re.search(r"\d+\s*(?:btl|btls|bottle|bottles)", norm))
+            or re.search(r"per\s+(?:[2-9]|\d{2,})\s*(?:btl|btls|bottle|bottles)", norm)
+            or re.search(r"(?:[2-9]|\d{2,})\s*(?:btl|btls|bottle|bottles)", norm))
         if _case_phrase:
             return "price_per_case"
         if _toks & {"btl", "btls", "bottle", "bottles"}:
             return "price_per_unit"
-    # token-subset fallback: "offer date (utc)" → "offer date"
+    # token-subset fallback: "offer date (utc)" → "offer date". Skip generic
+    # short keys that would hijack unrelated "* name/vol/code" headers — those
+    # map only on an EXACT match (Samuel round-11, Special Offers "NAME").
     for syn, field in _FIELD_SYNONYMS.items():
+        if syn in _GENERIC_EXACT_ONLY:
+            continue
         if norm == syn or norm.startswith(syn + " ") or norm.endswith(" " + syn):
             return field
     return None

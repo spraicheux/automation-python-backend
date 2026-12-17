@@ -102,6 +102,57 @@ def test_buyer_input_column_keeps_sheet_on_ai(tmp_path):
     assert _detect_header_row(wb.worksheets[0]) is None
 
 
+def test_offer_dap_sku_as_name_and_per_bottle_price(tmp_path):
+    """Samuel round-11 — OFFER DAP Loendersloot: the SKU column holds the product
+    NAME (no other name column), and 'Price for 1 btl' is a PER-UNIT price (a
+    count of 1 is not a case phrase)."""
+    path = _ws(tmp_path, [
+        ["SKU", "CI", "Quantity in Case", "ALC %", "Stock CS", "Price for 1 btl", "Price for Case"],
+        ["Balvenie 12Y Doublewood 0.7", 0.7, 6, 40, 246, 33.26, 199.56],
+        ["Glenfiddich 12Y 0.7", 0.7, 6, 40, 120, 20.0, 120.0],
+    ])
+    prods = extract_structured_products(path) or []
+    assert len(prods) == 2, prods
+    b = _one(prods, "Balvenie")
+    assert "Balvenie" in b.get("product_name", "")          # SKU → product_name
+    assert b.get("units_per_case") == 6                      # "Quantity in Case" = pack
+    assert b.get("price_per_unit") == 33.26                  # "1 btl" = per-unit, not per-case
+
+
+def test_match_header_one_bottle_is_per_unit():
+    from core.xlsx_structured import _match_header, _norm
+    assert _match_header(_norm("Price for 1 btl")) == "price_per_unit"
+    assert _match_header(_norm("Price per 6 bottles")) == "price_per_case"
+    assert _match_header(_norm("Price for Case")) == "price_per_case"
+
+
+def test_special_offers_name_and_special_prices(tmp_path):
+    """Samuel round-11 — Special Offers: NAME→product_name, CODE→reference,
+    SPECIAL PRICES→a bare price (basis unstated → flagged for review, not guessed)."""
+    path = _ws(tmp_path, [
+        ["CODE", "DEGRE", "VOL", "CASE SIZE", "WITH GB ?", "NAME", "EAN codes",
+         "AVAILABLE BTLS", "SPECIAL PRICES", "Requested Bottles"],
+        ["64922", 40, 0.7, 6, "WITH", "Soledade 5 Madeiras Cachaca", "7896113900794", 60, 19.05, ""],
+        ["54795", 40, 0.7, 6, "WITH", "Soledade Balsamo", "7896113900480", 60, 18.40, ""],
+    ])
+    prods = extract_structured_products(path) or []
+    assert len(prods) == 2, prods
+    s = _one(prods, "Soledade 5 Madeiras")
+    assert s.get("product_reference") == "64922"             # CODE
+    assert s.get("ean_code") == "7896113900794"
+    assert s.get("units_per_case") == 6                      # CASE SIZE
+    assert s.get("needs_manual_review") is True              # SPECIAL PRICES basis unstated
+
+
+def test_generic_name_header_does_not_hijack(tmp_path):
+    """The bare 'name' synonym maps only on an EXACT header — a 'Contact name'
+    column must NOT become the product name."""
+    from core.xlsx_structured import _match_header, _norm
+    assert _match_header(_norm("NAME")) == "product_name"
+    assert _match_header(_norm("Contact name")) != "product_name"
+    assert _match_header(_norm("Supplier name")) == "supplier_name"
+
+
 def test_exw_text_column_stays_location(tmp_path):
     """Control — an 'EXW' column of LOCATION codes ('NL') is NOT a price. With no
     other price column the sheet is correctly left to the AI path, never hijacked
