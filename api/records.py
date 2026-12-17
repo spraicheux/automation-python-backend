@@ -701,6 +701,30 @@ async def get_records(
     }
 
 
+def _best_per_supplier_spread(rows):
+    """Cross-supplier price spread for one peer, measured between the BEST (lowest)
+    valid price of each DISTINCT supplier — never a single supplier's own higher
+    price (Samuel round-9 §2: Armani Code must read 1.84 %, Balkan €49.00 vs
+    L'Oréal's best €49.90, not 5.9 % against L'Oréal's own €51.90). Suppliers are
+    de-aliased via _canonical_supplier (BLS = Balkan). Returns the percentage gap
+    between the two cheapest distinct suppliers, or None when fewer than two
+    distinct suppliers have a positive price."""
+    best = {}
+    for r in rows:
+        p = getattr(r, "price_per_unit_eur", None)
+        if not isinstance(p, (int, float)) or p <= 0:
+            continue
+        s = _canonical_supplier(r.supplier_name or getattr(r, "sender_email", "") or "")
+        if not s:
+            continue
+        if s not in best or p < best[s]:
+            best[s] = p
+    vals = sorted(best.values())
+    if len(vals) < 2 or not vals[0]:
+        return None
+    return round((vals[1] - vals[0]) / vals[0] * 100, 2)
+
+
 @router.get("/best-prices")
 async def get_best_prices(
     skip: int = Query(0),
@@ -1118,6 +1142,14 @@ async def get_best_prices(
                 "best_price_eur": best_row.price_per_unit_eur,
                 "best_uid": best_row.uid,
                 "best_supplier": _canonical_supplier(best_row.supplier_name),
+                # Cross-supplier spread = gap between the BEST price of each
+                # distinct supplier (Samuel round-9 §2 / round-10 §3). Split into
+                # a CURRENT spread (actionable ≤60-day offers only) and a
+                # HISTORICAL spread (ignores the age gate) so the dashboard and
+                # exports keep current purchasing opportunities clearly distinct
+                # from history. None when fewer than two distinct suppliers.
+                "current_spread_pct": _best_per_supplier_spread(active_rows),
+                "historical_spread_pct": _best_per_supplier_spread(historical_rows),
                 "offers": offers_with_flag,
             }
             peers.append(entry)

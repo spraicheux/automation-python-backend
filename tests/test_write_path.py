@@ -773,6 +773,39 @@ class TestBenchmarkExcludesBasisError:
         assert vals["samples"] == 1              # the basis-error row is excluded
 
 
+class TestCrossSupplierSpread:
+    """Samuel round-9 §2 / round-10 §3 — the cross-supplier spread must compare
+    the BEST (lowest) price of each DISTINCT supplier, never a single supplier's
+    own higher price. Implemented in the app (api.records._best_per_supplier_
+    spread) and exposed per peer as current_/historical_spread_pct."""
+    from types import SimpleNamespace as _NS
+
+    def _rows(self, *pairs):
+        from types import SimpleNamespace as NS
+        return [NS(price_per_unit_eur=p, supplier_name=s, sender_email=None)
+                for s, p in pairs]
+
+    def test_best_per_distinct_supplier(self):
+        from api.records import _best_per_supplier_spread
+        # Armani Code: Balkan 49.00; L'Oréal 49.90 AND 51.90 → 1.84%, not 5.9%.
+        rows = self._rows(("Balkan Luxury Supply Ltd.", 49.00),
+                          ("L'Oréal Luxury", 49.90),
+                          ("L'Oréal Luxury", 51.90))
+        assert _best_per_supplier_spread(rows) == 1.84
+
+    def test_single_supplier_no_spread(self):
+        from api.records import _best_per_supplier_spread
+        rows = self._rows(("Balkan Luxury Supply Ltd.", 49.00),
+                          ("Balkan Luxury Supply Ltd.", 51.90))
+        assert _best_per_supplier_spread(rows) is None
+
+    def test_zero_and_missing_prices_ignored(self):
+        from api.records import _best_per_supplier_spread
+        rows = self._rows(("A", 0.0), ("B", 10.0), ("C", 12.5))
+        # A's 0.0 is ignored; spread is B(10) vs C(12.5) = 25%.
+        assert _best_per_supplier_spread(rows) == 25.0
+
+
 class TestOtherCategoryFilter:
     """REQ 04 — the 'Other' pill isolates offers with no trade category."""
 
