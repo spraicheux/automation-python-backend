@@ -85,6 +85,24 @@ def test_pdf_with_image_table_flags_completeness_unverified(tmp_path):
     assert "image" in (out.get("review_reason") or "").lower(), out
 
 
+def test_pdf_with_text_offers_and_image_flags_completeness(tmp_path):
+    """Samuel r8 §2 — a PDF that DID yield text offers but also carries embedded
+    image(s) is not certified complete: it returns a completeness_note so the job
+    is checked (the image may be an additional table), while still keeping its
+    offers."""
+    oc.client.chat.completions.create = AsyncMock(side_effect=lambda **k: _resp(
+        json.dumps({"products": [{"product_name": "Grey Goose", "brand": "Grey Goose",
+                                  "unit_volume_ml": 700, "units_per_case": 6,
+                                  "price_per_unit": 20.0, "currency": "EUR",
+                                  "category_slug": "wines_spirits"}]})))
+    out = asyncio.run(oc.extract_from_file(
+        _write_pdf(tmp_path, with_image=True), "application/pdf"))
+    assert out.get("products"), "text offers should still be returned"
+    assert out.get("embedded_image_count", 0) >= 1, out
+    assert out.get("completeness_note"), out
+    assert "complete" in out["completeness_note"].lower()
+
+
 def test_pdf_truly_empty_not_flagged(tmp_path):
     # No text offers AND no embedded images → genuinely empty, not a review item.
     oc.client.chat.completions.create = AsyncMock(

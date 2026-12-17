@@ -3860,6 +3860,20 @@ PDF TEXT (pages {start_page + 1}–{end_page} of {total_pages}):
                         logger.error(f"[extract_from_file] PDF integrity recovery failed: {_rec_err}")
 
                 if all_pdf_products:
+                    # Mixed document: text offers WERE extracted, but the PDF also
+                    # carries embedded image(s). Those images may be additional
+                    # image-based tables holding offers the text layer cannot see,
+                    # so the extraction cannot be certified COMPLETE — surface it
+                    # for a completeness check rather than treating the job as
+                    # fully done (Samuel round-8 §2: "documents containing both
+                    # readable text offers and additional embedded image tables").
+                    _img_note = None
+                    if _embedded_image_count > 0:
+                        _img_note = (
+                            f"{_embedded_image_count} embedded image(s) present alongside the "
+                            f"{len(all_pdf_products)} text offer(s) — any image-based table is NOT "
+                            f"read by text extraction; verify completeness (image/OCR extraction "
+                            f"may be needed for the image content)")
                     return {
                         'products': all_pdf_products,
                         'total_products': len(all_pdf_products),
@@ -3873,6 +3887,8 @@ PDF TEXT (pages {start_page + 1}–{end_page} of {total_pages}):
                         # to source_files.expected_row_count so the
                         # incomplete flag reflects source vs imported.
                         'source_row_estimate': _source_row_estimate,
+                        'embedded_image_count': _embedded_image_count,
+                        'completeness_note': _img_note,
                     }
                 else:
                     # A PDF that yields NO text offers but carries embedded

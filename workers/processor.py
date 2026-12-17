@@ -3618,6 +3618,8 @@ async def process_offer(payload, job_id: str):
         _empty_attachments = []    # readable attachments that produced no rows
         _review_unverified = []    # (name, reason) — 0 rows but completeness unverified
                                    # (e.g. an image-based table the text layer can't read)
+        _completeness_notes = []   # offers WERE produced but the doc also has image
+                                   # table(s) → verify completeness (Samuel r8 §2)
 
         if payload.text_body:
             try:
@@ -3712,6 +3714,13 @@ async def process_offer(payload, job_id: str):
                                     for v in file_extracted.values())
                         if _produced:
                             _extracted_sources.append(f"attachment: {file_name}")
+                            # Offers were read, but if the file also carries image
+                            # table(s) the text layer can't see, its completeness
+                            # is not certified — surface a note (Samuel r8 §2).
+                            if (isinstance(file_extracted, dict)
+                                    and file_extracted.get("completeness_note")):
+                                _completeness_notes.append(
+                                    f"{file_name}: {file_extracted['completeness_note']}")
                         else:
                             _empty_attachments.append(file_name)
                             # An attachment that yielded 0 rows but whose
@@ -4874,7 +4883,13 @@ async def process_offer(payload, job_id: str):
                                   error=(("Needs review — " if _review_unverified
                                           else "No offer extracted — ") + "; ".join(_why)))
             else:
-                update_intake(job_id, status="done", products=len(offers))
+                # A completed job can still carry a completeness caveat: the file
+                # produced offers AND holds an image table that may contain more
+                # (Samuel r8 §2). Surface it as an informational note on the done
+                # row rather than marking the whole job for review.
+                _note = ("Completeness check — " + "; ".join(_completeness_notes)
+                         if _completeness_notes else None)
+                update_intake(job_id, status="done", products=len(offers), error=_note)
         except Exception as _ie:
             logger.warning(f"intake finalize failed for {job_id}: {_ie}")
 
