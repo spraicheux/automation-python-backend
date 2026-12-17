@@ -70,6 +70,10 @@ _FIELD_SYNONYMS: Dict[str, str] = {
     # Abbreviated bottles-per-case ("Btls / cs", "Btls per cs").
     "btls cs": "units_per_case", "btls per cs": "units_per_case",
     "btl cs": "units_per_case", "bottles cs": "units_per_case",
+    # Recurring supplier dialects (Samuel round-7 §6, deterministic templating):
+    # Spirits Export "BTL / CASE"; the Drinks price list "Carton Content".
+    "btl case": "units_per_case", "btls case": "units_per_case",
+    "carton content": "units_per_case",
     "abv": "alcohol_percent", "alcohol": "alcohol_percent", "alc": "alcohol_percent",
     "alcohol percent": "alcohol_percent", "alc vol": "alcohol_percent",
     "alcohol by volume": "alcohol_percent", "abv vol": "alcohol_percent",
@@ -166,6 +170,7 @@ _FIELD_SYNONYMS: Dict[str, str] = {
     "line": "_line_name", "product line": "_line_name",
     "line description": "product_name", "article": "product_name",
     "size": "_size", "volume": "_size", "format": "_size", "capacity": "_size",
+    "net contents": "_size", "net content": "_size",  # Drinks price list (§6)
     # ABV synonyms seen in the 98-file sample (Samuel 2026-12-15). Safe general
     # aliases — they do not, on their own, push a sheet past the structured-reader
     # threshold, so a file the LLM should keep is never hijacked.
@@ -348,6 +353,37 @@ def _detect_header_row(ws, scan: int = 12,
             else:
                 colmap = {c: f for c, f in colmap.items() if f != "_item_ref"}
                 seen_fields.discard("_item_ref")
+        # A bare incoterm-literal column ("EXW", "FCA") whose DATA cells are
+        # numeric is an ex-works unit PRICE, not a location header — map it to
+        # the bare-price field so the sheet reads deterministically (Samuel
+        # round-7 §6, Cosmetics-Stock: the "EXW" column holds 16.35, 1.41, …).
+        # Mapped to _price_value (not price_per_unit) so the unstated basis is
+        # retained as-quoted + flagged for review, never guessed (recon133/§3).
+        # Guarded on numeric data and on no price being mapped yet, so an "EXW"
+        # column of location codes ("NL") stays a location (W46/Cosmetics_Offer).
+        if not (_PRICE_FIELDS & seen_fields):
+            for _c, _f in list(colmap.items()):
+                if _f != "_incoterm_header":
+                    continue
+                _nums = _tot = 0
+                for _rr in range(r + 1, min(r + 9, ws.max_row + 1)):
+                    _v = ws.cell(row=_rr, column=_c).value
+                    if _v in (None, ""):
+                        continue
+                    _tot += 1
+                    if isinstance(_v, (int, float)) and not isinstance(_v, bool):
+                        _nums += 1
+                    else:
+                        try:
+                            float(str(_v).replace(",", ".").replace(" ", ""))
+                            _nums += 1
+                        except (TypeError, ValueError):
+                            pass
+                if _tot and _nums >= max(1, _tot * 0.6):
+                    colmap[_c] = "_price_value"
+                    seen_fields = set(colmap.values())
+                    break
+
         score = len(seen_fields)
         has_product = "product_name" in seen_fields or "brand" in seen_fields
         has_price = bool(_PRICE_FIELDS & seen_fields)

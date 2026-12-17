@@ -3616,6 +3616,8 @@ async def process_offer(payload, job_id: str):
         _extracted_sources = []    # human labels of content that yielded products
         _skipped_signatures = []   # signature/decorative images ignored
         _empty_attachments = []    # readable attachments that produced no rows
+        _review_unverified = []    # (name, reason) — 0 rows but completeness unverified
+                                   # (e.g. an image-based table the text layer can't read)
 
         if payload.text_body:
             try:
@@ -3712,6 +3714,16 @@ async def process_offer(payload, job_id: str):
                             _extracted_sources.append(f"attachment: {file_name}")
                         else:
                             _empty_attachments.append(file_name)
+                            # An attachment that yielded 0 rows but whose
+                            # completeness could not be established (e.g. a PDF
+                            # whose offers are an embedded image table) must be
+                            # flagged for review, not reported as empty (Samuel §3).
+                            if (isinstance(file_extracted, dict)
+                                    and file_extracted.get("completeness_unverified")):
+                                _review_unverified.append((
+                                    file_name,
+                                    file_extracted.get("review_reason")
+                                    or "completeness unverified — needs review"))
 
                         if file_extracted:
                             logger.info(f"File extraction completed for {file_name}")
@@ -4832,20 +4844,35 @@ async def process_offer(payload, job_id: str):
                     update_intake(job_id, status="stock_update", products=0,
                                   error=_su.get("summary"))
                 else:
+                    _review_names = {fn for fn, _ in _review_unverified}
                     _why = []
+                    # Completeness-unverified documents (e.g. an image-based
+                    # table) are flagged for REVIEW, never reported as empty
+                    # (Samuel round-7 §3).
+                    if _review_unverified:
+                        _why.append("completeness unverified — "
+                                    + "; ".join(f"{fn} ({rsn})"
+                                                for fn, rsn in _review_unverified))
                     if _skipped_signatures:
                         _why.append("only signature/decorative image(s): "
                                     + ", ".join(_skipped_signatures))
-                    if _empty_attachments:
+                    _other_empty = [f for f in _empty_attachments
+                                    if f not in _review_names]
+                    if _other_empty:
                         _why.append("unreadable/empty attachment(s): "
-                                    + ", ".join(_empty_attachments))
+                                    + ", ".join(_other_empty))
                     if not _why:
                         _why.append("no offer content could be extracted from the "
                                     "message body or attachments")
+                    # Both statuses render amber "NEEDS REVIEW"; needs_review makes
+                    # the "a human must look — not empty" intent explicit when the
+                    # completeness could not be established.
+                    _status = "needs_review" if _review_unverified else "no_offer_content"
                     logger.warning(f"Job {job_id} produced 0 offers — flagged: "
                                    + "; ".join(_why))
-                    update_intake(job_id, status="no_offer_content", products=0,
-                                  error="No offer extracted — " + "; ".join(_why))
+                    update_intake(job_id, status=_status, products=0,
+                                  error=(("Needs review — " if _review_unverified
+                                          else "No offer extracted — ") + "; ".join(_why)))
             else:
                 update_intake(job_id, status="done", products=len(offers))
         except Exception as _ie:

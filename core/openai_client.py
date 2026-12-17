@@ -2400,6 +2400,36 @@ def _flatten_workbook_text(file_path: str) -> str:
     return "\n".join(lines)
 
 
+def _pdf_embedded_image_count(pdf_reader) -> int:
+    """Count embedded raster images (image XObjects) across all pages WITHOUT
+    decoding them — fast, deterministic, no OpenAI. Used to tell a genuinely
+    empty PDF from one whose offers live in an embedded image / scanned table
+    that the text layer cannot see. The latter must be flagged 'completeness
+    unverified — needs review', never reported as containing no offers (Samuel
+    round-7 §3: Alcodis Special Offers.pdf and DP Moet old vintages.pdf carry 12
+    and 7 priced lines inside image tables, yet were classified as empty)."""
+    n = 0
+    try:
+        for page in pdf_reader.pages:
+            try:
+                res = page.get("/Resources")
+                xobj = res.get("/XObject") if res else None
+                if not xobj:
+                    continue
+                xobj = xobj.get_object()
+                for key in xobj:
+                    try:
+                        if xobj[key].get_object().get("/Subtype") == "/Image":
+                            n += 1
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+    except Exception:
+        return n
+    return n
+
+
 async def extract_from_file(file_path: str, content_type: str) -> Dict[str, Any]:
     logger.info(f"[extract_from_file] ===== START =====")
     logger.info(f"[extract_from_file] file_path: {file_path!r}")
@@ -3505,6 +3535,12 @@ async def extract_from_file(file_path: str, content_type: str) -> Dict[str, Any]
                         logger.info(f"[extract_from_file] PDF page {page_num + 1}/{num_pages}: extracted {len(page_text)} chars")
                         pages_text.append((page_num + 1, page_text))
 
+                    # Deterministic embedded-image count (no decode, no OpenAI):
+                    # distinguishes a truly empty PDF from one whose offers are an
+                    # embedded image/table the text layer can't read (Samuel §3).
+                    _embedded_image_count = _pdf_embedded_image_count(pdf_reader)
+                    logger.info(f"[extract_from_file] PDF embedded image XObjects: {_embedded_image_count}")
+
                 total_pages = len(pages_text)
                 total_pdf_batches = (total_pages + PAGES_PER_BATCH - 1) // PAGES_PER_BATCH
                 logger.info(f"[extract_from_file] PDF: {total_pages} page(s) → {total_pdf_batches} batch(es) of up to {PAGES_PER_BATCH} pages")
@@ -3839,10 +3875,28 @@ PDF TEXT (pages {start_page + 1}–{end_page} of {total_pages}):
                         'source_row_estimate': _source_row_estimate,
                     }
                 else:
-                    logger.warning(f"[extract_from_file] No products extracted from PDF — returning empty result")
+                    # A PDF that yields NO text offers but carries embedded
+                    # image(s) is NOT empty — its offers are almost certainly an
+                    # image/scanned table the text layer can't read. Signal
+                    # 'completeness unverified' so the caller flags it for review
+                    # (and, with approval, an image/vision pass) instead of
+                    # recording it as containing no offers (Samuel round-7 §3).
+                    _unverified = _embedded_image_count > 0
+                    _review_reason = (
+                        f"contains {_embedded_image_count} embedded image(s) — likely an "
+                        f"image-based table the text layer cannot read; completeness "
+                        f"cannot be established, needs review / image extraction"
+                        if _unverified else None)
+                    logger.warning(
+                        f"[extract_from_file] No text products from PDF — "
+                        f"{'IMAGE-BASED TABLE, completeness unverified' if _unverified else 'genuinely empty'} "
+                        f"({_embedded_image_count} embedded image(s))")
                     return {"products": [], "error": "No products extracted from PDF",
                             "source_text": _joined_pdf_text,
-                            "source_row_estimate": _source_row_estimate}
+                            "source_row_estimate": _source_row_estimate,
+                            "completeness_unverified": _unverified,
+                            "embedded_image_count": _embedded_image_count,
+                            "review_reason": _review_reason}
 
             except ImportError:
                 logger.error(f"[extract_from_file] PyPDF2 is NOT installed — cannot process PDF")

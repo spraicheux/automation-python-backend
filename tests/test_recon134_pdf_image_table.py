@@ -1,0 +1,96 @@
+"""recon134 regression guard — Samuel round-7 §3 (image-table PDFs).
+
+Alcodis Special Offers.pdf (12 priced lines) and DP Moet old vintages.pdf (7
+lines) carry their offers inside EMBEDDED IMAGE tables that a text/PDF reader
+cannot see, so they extracted 0 rows and were wrongly classified as containing
+no offers. A PDF that yields no text offers but holds embedded image(s) must be
+flagged "completeness unverified — needs review", never reported as empty.
+
+These tests build minimal PDFs in-memory (no large fixtures) and mock the
+OpenAI client, so they run offline with no network and no cost.
+"""
+import io
+import os
+import sys
+import json
+import asyncio
+import pathlib
+from unittest.mock import AsyncMock, MagicMock
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+os.environ.setdefault("OPENAI_API_KEY", "sk-test-not-used-in-unit-tests")
+os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+
+import pypdf  # noqa: E402
+from pypdf.generic import (DictionaryObject, NameObject, NumberObject,  # noqa: E402
+                           DecodedStreamObject)
+
+import core.openai_client as oc  # noqa: E402
+
+
+def _make_pdf_bytes(with_image: bool) -> bytes:
+    """A one-page PDF; optionally with a 1x1 embedded image XObject and no text."""
+    w = pypdf.PdfWriter()
+    w.add_blank_page(width=200, height=200)
+    if with_image:
+        img = DecodedStreamObject()
+        img.set_data(b"\xff\x00\x00")               # 1x1 RGB pixel
+        img[NameObject("/Type")] = NameObject("/XObject")
+        img[NameObject("/Subtype")] = NameObject("/Image")
+        img[NameObject("/Width")] = NumberObject(1)
+        img[NameObject("/Height")] = NumberObject(1)
+        img[NameObject("/ColorSpace")] = NameObject("/DeviceRGB")
+        img[NameObject("/BitsPerComponent")] = NumberObject(8)
+        ref = w._add_object(img)
+        res = w.pages[0].get("/Resources")
+        xobj = DictionaryObject()
+        xobj[NameObject("/Im0")] = ref
+        res[NameObject("/XObject")] = xobj
+    buf = io.BytesIO()
+    w.write(buf)
+    return buf.getvalue()
+
+
+def _write_pdf(tmp_path, with_image: bool) -> str:
+    p = tmp_path / ("image.pdf" if with_image else "text.pdf")
+    p.write_bytes(_make_pdf_bytes(with_image))
+    return str(p)
+
+
+def _resp(content):
+    r = MagicMock()
+    r.choices = [MagicMock()]
+    r.choices[0].message.content = content
+    r.choices[0].finish_reason = "stop"
+    return r
+
+
+def test_embedded_image_count_detects_images(tmp_path):
+    with_img = pypdf.PdfReader(_write_pdf(tmp_path, True))
+    no_img = pypdf.PdfReader(_write_pdf(tmp_path, False))
+    assert oc._pdf_embedded_image_count(with_img) >= 1
+    assert oc._pdf_embedded_image_count(no_img) == 0
+
+
+def test_pdf_with_image_table_flags_completeness_unverified(tmp_path):
+    # The LLM sees (near-)empty text and returns no products — exactly what
+    # happens when the offers live only in an embedded image table.
+    oc.client.chat.completions.create = AsyncMock(
+        side_effect=lambda **k: _resp(json.dumps({"products": []})))
+    out = asyncio.run(oc.extract_from_file(
+        _write_pdf(tmp_path, with_image=True), "application/pdf"))
+    assert out.get("products") == []
+    assert out.get("completeness_unverified") is True, out
+    assert out.get("embedded_image_count", 0) >= 1, out
+    assert "image" in (out.get("review_reason") or "").lower(), out
+
+
+def test_pdf_truly_empty_not_flagged(tmp_path):
+    # No text offers AND no embedded images → genuinely empty, not a review item.
+    oc.client.chat.completions.create = AsyncMock(
+        side_effect=lambda **k: _resp(json.dumps({"products": []})))
+    out = asyncio.run(oc.extract_from_file(
+        _write_pdf(tmp_path, with_image=False), "application/pdf"))
+    assert out.get("products") == []
+    assert out.get("completeness_unverified") is False, out
+    assert out.get("embedded_image_count", 0) == 0, out
