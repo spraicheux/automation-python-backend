@@ -3912,12 +3912,44 @@ PDF TEXT (pages {start_page + 1}–{end_page} of {total_pages}):
                         'completeness_note': _img_note,
                     }
                 else:
-                    # A PDF that yields NO text offers but carries embedded
-                    # image(s) is NOT empty — its offers are almost certainly an
-                    # image/scanned table the text layer can't read. Signal
+                    # A PDF that yields NO text offers but carries an embedded
+                    # image table: read it with LOCAL OCR ($0, no AI) when
+                    # Tesseract is installed (Samuel round-11 §1). Every OCR-derived
+                    # row is flagged needs_manual_review, so it is visible for
+                    # confirmation but never auto-trusted. If Tesseract is absent or
+                    # nothing parses, fall through to the completeness-unverified
+                    # flag below (unchanged).
+                    if _embedded_image_count > 0:
+                        try:
+                            from core.local_ocr import extract_offers_from_pdf_images
+                            _ocr_offers = extract_offers_from_pdf_images(file_path)
+                        except Exception as _oe:
+                            logger.warning(f"[extract_from_file] local OCR error: {_oe}")
+                            _ocr_offers = []
+                        if _ocr_offers:
+                            _cleaned = []
+                            for _p in _ocr_offers:
+                                try:
+                                    _c = clean_product_data(_p)
+                                except Exception:
+                                    _c = _p
+                                _c['_structured_row'] = True
+                                _c['needs_manual_review'] = True   # OCR-derived → always review
+                                _cleaned.append(_c)
+                            logger.info(f"[extract_from_file] LOCAL OCR recovered {len(_cleaned)} "
+                                        f"offer(s) from image table(s) — flagged for review")
+                            return {
+                                'products': _cleaned,
+                                'total_products': len(_cleaned),
+                                'file_type': 'pdf',
+                                'source_text': _joined_pdf_text,
+                                'source_row_estimate': max(_source_row_estimate, len(_cleaned)),
+                                'extraction_method': 'local_ocr_image_table',
+                            }
+                    # No text offers and no local OCR result: its offers are almost
+                    # certainly an image table the text layer can't read. Signal
                     # 'completeness unverified' so the caller flags it for review
-                    # (and, with approval, an image/vision pass) instead of
-                    # recording it as containing no offers (Samuel round-7 §3).
+                    # instead of recording it as containing no offers (round-7 §3).
                     _unverified = _embedded_image_count > 0
                     _review_reason = (
                         f"contains {_embedded_image_count} embedded image(s) — likely an "

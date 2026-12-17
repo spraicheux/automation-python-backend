@@ -280,6 +280,9 @@
     .qual-pip.ok { background: rgba(52,211,153,0.12); color: var(--green); }
     .qual-pip.warn { background: rgba(251,191,36,0.12); color: #eab308; border: 1px dashed rgba(251,191,36,0.55); }
     .peer-count { font-size: 11px; color: var(--muted); letter-spacing: 0.03em; }
+    .peer-spread { font-size: 10px; letter-spacing: 0.04em; padding: 2px 8px; border-radius: 8px; font-weight: 600; margin-left: 6px; }
+    .peer-spread.current { background: rgba(52,211,153,0.12); color: var(--green); }
+    .peer-spread.historical { background: rgba(148,163,184,0.14); color: var(--muted); }
     .peer-best-price { font-family: 'DM Mono', monospace; font-weight: 700; color: var(--green); font-size: 15px; }
     .bp-peer.unqualified .peer-best-price { color: #eab308; }
     .peer-best-price.nocurrent { color: var(--text-dim); font-weight: 600; }
@@ -3304,10 +3307,19 @@
       const qualBadge = p.is_qualified
         ? `<span class="qual-pip ok" title="Both incoterm and location known for every offer in this peer group">qualified</span>`
         : `<span class="qual-pip warn" title="One or more offers in this peer group have unknown incoterm or location. Best Price shown but not trusted.">unverified</span>`;
+      // Cross-supplier spread (gap between the two cheapest DISTINCT suppliers).
+      // A CURRENT spread uses only actionable ≤60-day offers; otherwise a
+      // HISTORICAL spread is shown, clearly labelled so it is never mistaken for
+      // a live purchasing opportunity (Samuel round-10/11).
+      const spreadBadge = (p.current_spread_pct != null)
+        ? `<span class="peer-spread current" title="Price gap between the two cheapest distinct suppliers, from currently-actionable offers (≤60 days)">spread ${p.current_spread_pct}% · current</span>`
+        : (p.historical_spread_pct != null)
+          ? `<span class="peer-spread historical" title="HISTORICAL price gap between the two cheapest distinct suppliers — not a current purchasing opportunity">spread ${p.historical_spread_pct}% · historical</span>`
+          : '';
 
       return `<div class="bp-peer ${p.is_qualified ? '' : 'unqualified'}">
         <div class="bp-peer-head">
-          <div class="bp-peer-left">${termsLabel}${qualBadge}<span class="peer-count">${p.supplier_count} supplier${p.supplier_count === 1 ? '' : 's'}</span></div>
+          <div class="bp-peer-left">${termsLabel}${qualBadge}<span class="peer-count">${p.supplier_count} supplier${p.supplier_count === 1 ? '' : 's'}</span>${spreadBadge}</div>
           <div class="bp-peer-right">${bestNumber}</div>
         </div>
         <table class="bp-offers">

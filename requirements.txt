@@ -64,3 +64,8 @@ vine==5.1.0
 watchfiles==1.1.1
 wcwidth==0.6.0
 websockets==16.0
+
+# Local OCR for image-table PDFs (Samuel round-11) — no AI/network at runtime
+pymupdf>=1.24
+pytesseract>=0.3.10
+pillow>=10.0

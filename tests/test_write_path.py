@@ -799,6 +799,15 @@ class TestCrossSupplierSpread:
                           ("Balkan Luxury Supply Ltd.", 51.90))
         assert _best_per_supplier_spread(rows) is None
 
+    def test_case_and_whitespace_variants_are_one_supplier(self):
+        # Samuel round-11 §2 — "FBC Trades" and "FBC TRADES" are the same house,
+        # so no cross-supplier spread; and the BLS alias folds into Balkan too.
+        from api.records import _best_per_supplier_spread
+        assert _best_per_supplier_spread(
+            self._rows(("FBC Trades", 5.30), ("FBC TRADES", 5.41))) is None
+        assert _best_per_supplier_spread(
+            self._rows(("Balkan Luxury Supply Ltd.", 22.0), ("  bls ", 25.5))) is None
+
     def test_zero_and_missing_prices_ignored(self):
         from api.records import _best_per_supplier_spread
         rows = self._rows(("A", 0.0), ("B", 10.0), ("C", 12.5))

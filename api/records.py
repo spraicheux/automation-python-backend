@@ -194,6 +194,7 @@ def _is_unidentified_supplier(row) -> bool:
 from core.eligibility import (  # noqa: E402
     SUPPLIER_ALIASES as _SUPPLIER_ALIASES,
     canonical_supplier as _canonical_supplier,
+    supplier_key as _supplier_key,
     row_flags as _row_flags,
     DERIVED_PRICE_FLAG as _DERIVED_PRICE_FLAG,
     basis_error_uids as _basis_error_uids,
@@ -706,15 +707,16 @@ def _best_per_supplier_spread(rows):
     valid price of each DISTINCT supplier — never a single supplier's own higher
     price (Samuel round-9 §2: Armani Code must read 1.84 %, Balkan €49.00 vs
     L'Oréal's best €49.90, not 5.9 % against L'Oréal's own €51.90). Suppliers are
-    de-aliased via _canonical_supplier (BLS = Balkan). Returns the percentage gap
-    between the two cheapest distinct suppliers, or None when fewer than two
-    distinct suppliers have a positive price."""
+    identified by supplier_key, which folds case, whitespace AND known aliases
+    (so "FBC Trades" = "FBC TRADES", and BLS = Balkan — Samuel round-11 §2).
+    Returns the percentage gap between the two cheapest distinct suppliers, or
+    None when fewer than two distinct suppliers have a positive price."""
     best = {}
     for r in rows:
         p = getattr(r, "price_per_unit_eur", None)
         if not isinstance(p, (int, float)) or p <= 0:
             continue
-        s = _canonical_supplier(r.supplier_name or getattr(r, "sender_email", "") or "")
+        s = _supplier_key(r.supplier_name or getattr(r, "sender_email", "") or "")
         if not s:
             continue
         if s not in best or p < best[s]:
@@ -1136,7 +1138,7 @@ async def get_best_prices(
                 # the historical headline still renders, flagged as historical.
                 "has_current_offer": bool(active_rows),
                 "best_is_expired": bool(_is_expired(best_row)),
-                "supplier_count": len({_canonical_supplier(r.supplier_name or r.sender_email or '')
+                "supplier_count": len({_supplier_key(r.supplier_name or r.sender_email or '')
                                        for r in pg_rows
                                        if not _is_unidentified_supplier(r)}),
                 "best_price_eur": best_row.price_per_unit_eur,
@@ -1174,9 +1176,10 @@ async def get_best_prices(
         # de-pollutes the count and drives the 2+-supplier comparison gate
         # applied after the roll-up (Samuel recon86). An absent supplier keeps
         # its legacy '' bucketing. recon128 pt3: fold known aliases (BLS =
-        # Balkan Luxury Supply Ltd.) so one seller under two names is not counted
-        # as a cross-supplier comparison.
-        supplier_count = len({_canonical_supplier(r.supplier_name or r.sender_email or '')
+        # Balkan Luxury Supply Ltd.); recon138 (Samuel round-11 §2): key on
+        # supplier_key so case/whitespace variants ("FBC Trades" = "FBC TRADES")
+        # are one identity — otherwise they inflated the cross-supplier count.
+        supplier_count = len({_supplier_key(r.supplier_name or r.sender_email or '')
                               for r in rows_in
                               if not _is_unidentified_supplier(r)})
 
