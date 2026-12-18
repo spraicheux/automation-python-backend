@@ -3606,29 +3606,58 @@ async def extract_from_file(file_path: str, content_type: str) -> Dict[str, Any]
                 _text_offer_lines = len(_re_ocr.findall(r"\d{8,14}\s+[\d.]+", _pre_text))
                 if _embedded_image_count > 0 and _text_offer_lines == 0:
                     try:
-                        from core.local_ocr import extract_offers_from_pdf_images
+                        from core.local_ocr import (extract_offers_from_pdf_images,
+                                                    reconcile_mixed_pdf)
                         _ocr_first = extract_offers_from_pdf_images(file_path)
                     except Exception as _oe:
                         logger.warning(f"[extract_from_file] OCR-first attempt failed: {_oe}")
                         _ocr_first = []
-                    if _ocr_first:
-                        _cleaned = []
-                        for _p in _ocr_first:
-                            try:
-                                _c = clean_product_data(_p)
-                            except Exception:
-                                _c = _p
-                            _c['_structured_row'] = True
-                            _c['needs_manual_review'] = True   # OCR-derived → always review
-                            _cleaned.append(_c)
-                        logger.info(f"[extract_from_file] LOCAL OCR (first) recovered "
-                                    f"{len(_cleaned)} offer(s) from image table(s) — LLM skipped")
+                    _cleaned = []
+                    for _p in (_ocr_first or []):
+                        try:
+                            _c = clean_product_data(_p)
+                        except Exception:
+                            _c = _p
+                        _c['_structured_row'] = True
+                        _c['needs_manual_review'] = True   # OCR-derived → always review
+                        _cleaned.append(_c)
+                    # Reconcile with readable priced offer lines in the TEXT layer
+                    # (a MIXED image/text PDF) — dedup against the OCR rows and
+                    # warn on any priced line we could not parse, so nothing priced
+                    # is silently dropped (Samuel round-12 §1).
+                    try:
+                        _merged, _n_txt, _completeness = reconcile_mixed_pdf(_cleaned, _pre_text)
+                    except Exception as _re2:
+                        logger.warning(f"[extract_from_file] mixed-PDF reconcile failed: {_re2}")
+                        _merged, _n_txt, _completeness = _cleaned, 0, None
+                    for _t in _merged[len(_cleaned):]:
+                        try:
+                            _ti = clean_product_data(_t)
+                        except Exception:
+                            _ti = _t
+                        _ti['needs_manual_review'] = True
+                        _merged[_merged.index(_t)] = _ti
+                    if _n_txt:
+                        logger.info(f"[extract_from_file] mixed-PDF: recovered {_n_txt} "
+                                    f"readable priced text offer(s) alongside the OCR rows")
+                    if _completeness:
+                        logger.warning(f"[extract_from_file] mixed-PDF completeness: {_completeness}")
+                        _merged.append({
+                            'product_name': '⚠ Completeness check — unmatched priced line(s)',
+                            'needs_manual_review': True,
+                            'error_flags': [_completeness],
+                            '_structured_row': True,
+                            'source_type': 'completeness_warning',
+                        })
+                    if _merged:
+                        logger.info(f"[extract_from_file] LOCAL OCR (first) + text reconcile → "
+                                    f"{len(_merged)} offer(s) — LLM skipped")
                         return {
-                            'products': _cleaned,
-                            'total_products': len(_cleaned),
+                            'products': _merged,
+                            'total_products': len(_merged),
                             'file_type': 'pdf',
                             'source_text': _pre_text,
-                            'source_row_estimate': len(_cleaned),
+                            'source_row_estimate': len(_merged),
                             'extraction_method': 'local_ocr_image_table',
                         }
 

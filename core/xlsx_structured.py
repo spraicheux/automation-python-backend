@@ -210,6 +210,11 @@ _FIELD_SYNONYMS: Dict[str, str] = {
     # size (NOT stock qty); Special Offers CODE/VOL/CASE SIZE/NAME/SPECIAL PRICES.
     "quantity in case": "units_per_case", "qty in case": "units_per_case",
     "quantity per case": "units_per_case",
+    # OFFER DAP Loendersloot "CI" column = the bottle content in litres (0.7, 0.5,
+    # 1) — the size is otherwise only in some SKU names ("… 0,7 / 6"), so the CI
+    # column is the one reliable per-row source (Samuel round-12 §2). The unit-less
+    # value is scaled by the per-column volume-unit inference below.
+    "ci": "_size",
     "code": "product_reference", "vol": "_size", "case size": "units_per_case",
     "name": "product_name",
     "special prices": "_price_value", "special price": "_price_value",
@@ -523,6 +528,42 @@ def _parse_size_with_header_unit(raw: Any, header: Any) -> Optional[float]:
     if unit == "cl":
         return v * 10
     return v  # ml (default when the header gives no unit)
+
+
+def _infer_bare_size_unit(values: List[Any], is_drinks: bool) -> Optional[str]:
+    """Infer the unit of a bottle-size column that states BARE numbers with no
+    inline unit and whose HEADER names no unit either (Samuel round-12 §2).
+
+    Recurring drinks templates state the size unit-less in three different units:
+    Special Offers "VOL" = 0.7 (litres), PRICELIST OFFERS "content" = 70
+    (centilitres), OFFER DAP "CI" = 0.7 (litres). Defaulting such a column to
+    millilitres stored 0.7 ml / 70 ml and corrupted product identity + every
+    cross-supplier comparison. Infer the unit from the whole column's values and
+    return 'l' / 'cl' / 'ml' (or None to keep the caller's ml default).
+
+    Gated to DRINKS sheets (an ABV/alcohol column present) so a cosmetics "Size"
+    column of bare millilitres (30, 50, 100) is never rescaled — the three target
+    files are all spirits lists with a DEGRE / alc.vol / ALC % column."""
+    if not is_drinks:
+        return None
+    nums = [float(v) for v in values
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0]
+    if not nums:
+        return None
+    # A non-integer below ~16 can only be litres — no bottle is 0.7 cl or 0.7 ml
+    # (0.7, 0.75, 1.5, 4.8). One such value fixes the unit for the whole column.
+    if any(v < 16 and abs(v - round(v)) > 1e-9 for v in nums):
+        return "l"
+    # All bare integers small (<= 18) are litres (1 L bottle, 5 L / 10 L keg).
+    if max(nums) <= 18:
+        return "l"
+    # Bare integers in the centilitre band (35/50/70/75/100/150/200 cl) — never
+    # plausible as millilitres for a wholesale spirits line (a 70 ml whisky is
+    # not a case offer), so read them as centilitres.
+    if max(nums) <= 200:
+        return "cl"
+    # >= ~350 the column is already in millilitres (700, 750, 1000) — keep ml.
+    return None
 
 
 # The EU wholesale template carries the bottle size INSIDE the product
@@ -1290,6 +1331,80 @@ def extract_structured_products(file_path: str,
         _max_col = ws.max_column or 1
         _max_row = ws.max_row or 1
 
+        # ── Per-sheet pre-pass (Samuel round-12) ──────────────────────────────
+        # Three recurring-template fixes that need WHOLE-COLUMN context, decided
+        # once per sheet before the row loop:
+        #   §2 volume — a bottle-size column that states a bare, unit-less number
+        #     is scaled by a unit inferred from the column's values (litres for
+        #     Special Offers "VOL"/OFFER DAP "CI", centilitres for PRICELIST
+        #     "content") instead of defaulting every value to millilitres.
+        #   §3 currency — a column whose cells are the literal currency word
+        #     ("Euro") states the price currency the numeric price columns omit.
+        #   §3 stock — a count that sits in an unlabelled column next to a unit-
+        #     word column ("Cases") is the stock quantity.
+        _is_drinks = "alcohol_percent" in set(colmap.values())
+        _sample_rows = range(header_row + 1, min(header_row + 61, _max_row + 1))
+
+        _sheet_size_unit: Dict[int, str] = {}
+        for _sc, _sf in colmap.items():
+            if _sf != "_size":
+                continue
+            if _HEADER_UNIT_RE.search(_norm(ws.cell(row=header_row, column=_sc).value)):
+                continue  # header already names a unit — honour it, don't infer
+            _vals = [ws.cell(row=_rr, column=_sc).value for _rr in _sample_rows]
+            _unit = _infer_bare_size_unit(_vals, _is_drinks)
+            if _unit:
+                _sheet_size_unit[_sc] = _unit
+
+        # Currency-literal column: header is a currency word AND the data cells are
+        # that word (text), not numbers — so it is a currency INDICATOR, not a
+        # price column. (The bare-currency header otherwise maps to price_per_unit
+        # and is then stripped by the two-row-header merge, losing the currency.)
+        for _cc in range(1, _max_col + 1):
+            if _cc in colmap and colmap[_cc] not in ("price_per_unit", "price_per_case"):
+                continue
+            _hw = _CUR_WORDS.get(_norm(ws.cell(row=header_row, column=_cc).value))
+            _tot = _lit = 0
+            for _rr in _sample_rows:
+                _v = ws.cell(row=_rr, column=_cc).value
+                if _v in (None, ""):
+                    continue
+                _tot += 1
+                if isinstance(_v, str) and _norm(_v) in _CUR_WORDS:
+                    _lit += 1
+            if _tot and _lit >= max(1, _tot * 0.6) and (_hw or _lit == _tot):
+                colmap[_cc] = "_currency_col"
+
+        # Stock count in an unlabelled column beside a unit-word column: a column
+        # whose cells are the literal word "cases"/"case" marks the quantity unit,
+        # and the count sits in the adjacent unmapped numeric column (PRICELIST
+        # OFFERS: the count 20 is left of the "Cases" column).
+        for _uc in range(1, _max_col + 1):
+            _tot = _lit = 0
+            for _rr in _sample_rows:
+                _v = ws.cell(row=_rr, column=_uc).value
+                if _v in (None, ""):
+                    continue
+                _tot += 1
+                if isinstance(_v, str) and _norm(_v) in ("cases", "case"):
+                    _lit += 1
+            if not (_tot and _lit >= max(1, _tot * 0.6)):
+                continue
+            for _nb in (_uc - 1, _uc + 1):
+                if _nb < 1 or _nb > _max_col or _nb in colmap:
+                    continue
+                _nums = _ntot = 0
+                for _rr in _sample_rows:
+                    _v = ws.cell(row=_rr, column=_nb).value
+                    if _v in (None, ""):
+                        continue
+                    _ntot += 1
+                    if isinstance(_v, (int, float)) and not isinstance(_v, bool):
+                        _nums += 1
+                if _ntot and _nums >= max(1, _ntot * 0.6):
+                    colmap[_nb] = "_quantity"
+                    break
+
         for r in range(header_row + 1, _max_row + 1):
             prod: Dict[str, Any] = {}
             qty_val: Optional[float] = None
@@ -1496,6 +1611,16 @@ def extract_structured_products(file_path: str,
                     size_raw = val
                     prod["packaging_raw"] = str(val).strip()
                     ml = _parse_size_ml(val)
+                    if ml is None and col in _sheet_size_unit \
+                            and not re.search(r"[A-Za-z]", str(val)):
+                        # Bare, unit-less number in a drinks size column whose unit
+                        # was inferred for the whole column (litres / centilitres)
+                        # — scale it so 0.7 → 700 ml, 70 → 700 ml, not → ml bare
+                        # (Samuel round-12 §2).
+                        _vv = _to_float(val)
+                        if _vv is not None:
+                            _u = _sheet_size_unit[col]
+                            ml = _vv * 1000 if _u == "l" else _vv * 10 if _u == "cl" else _vv
                     if ml is None:
                         # Bare number ("700") whose unit is only in the header
                         # ("Size (ml)"); _parse_size_ml needs an inline unit.
@@ -1510,6 +1635,17 @@ def extract_structured_products(file_path: str,
                                         str(val), re.IGNORECASE)
                         if _gm:
                             prod["size_weight_g"] = float(_gm.group(1).replace(",", "."))
+                elif field == "_currency_col":
+                    # A column stating the price currency as a literal word
+                    # ("Euro") — the numeric price columns carry no symbol, so this
+                    # is the only currency source (Samuel round-12 §3, PRICELIST
+                    # OFFERS UPDATED). Confirm it and clear any "no currency" flag a
+                    # price column set before this column was read.
+                    _cw = _CUR_WORDS.get(_norm(val)) or _detect_currency(str(val))
+                    if _cw:
+                        prod["currency"] = _cw
+                        prod.pop("_price_no_currency", None)
+                        prod.pop("_quote_symbol", None)
                 elif field == "_category":
                     slug = _category_slug(val)
                     if slug:
