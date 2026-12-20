@@ -51,6 +51,13 @@ def _fit(im):
 # a volume unit so "0,75L" is never read as a price.
 _PRICE = re.compile(r"(\d{1,4})[.,]\s?(\d{2})(?!\d)(?!\s?(?:l|cl|ml|litro|litros)\b)", re.IGNORECASE)
 _LEAD_REF = re.compile(r"^\s*([0-9]+(?:[.\-/][0-9]+)+|[A-Z]{1,4}\d{2,})\b")
+# Tokens that are NOT a quantity but carry digits and sit between the product and
+# the price — the ABV ("12,5%"), the bottle size ("1,5L", "0,75L", "70cl") and a
+# 4-digit vintage year ("2010"). Masking them first lets the bottle/case count be
+# found wherever it lands and stops a year being read as a quantity (round-12.1 §3).
+_ABV_TOK = re.compile(r"\d+(?:[.,]\d+)?\s*[%°]")
+_SIZE_TOK = re.compile(r"\d+(?:[.,]\d+)?\s*(?:cl|ml|l|litro|litros)\b", re.IGNORECASE)
+_YEAR_TOK = re.compile(r"\b(?:19|20)\d{2}\b")
 _CUR = re.compile(r"€|\beur\b|\beuro\b", re.IGNORECASE)
 _HEADER_HINT = re.compile(r"\b(product|description|price|euro|bottles|popis|qty|quantity)\b\s*$", re.IGNORECASE)
 
@@ -166,10 +173,23 @@ def _parse_line(line: str):
     ref_m = _LEAD_REF.match(s)
     ref = ref_m.group(1) if ref_m else None             # FULL ref, verbatim ("2.8743")
     head = s[ref_m.end():m.start()] if ref_m else s[:m.start()]
-    qty_m = re.search(r"(\d{1,6})\s*$", head)
-    qty = int(qty_m.group(1)) if qty_m else None
-    product = (head[:qty_m.start()] if qty_m else head).strip(" .,:-|[]'`")
-    product = re.sub(r"\s*€\s*$", "", product)           # drop trailing currency glyph
+    # Quantity = the bottle/case count immediately before the price. Mask the ABV
+    # ("12,5%", "16°"), the bottle size ("1,5L", "0,70 Litros") and a vintage year
+    # ("2010"), strip trailing OCR grid artifacts ("(R)", "| 1"), THEN take the
+    # trailing integer. This recovers the count wherever a size/ABV sits between it
+    # and the price (Samuel round-12.1 §3: Dom Pérignon Blanc 2010 → 127) while
+    # staying None for a line that truly has no count (Alcodis "…16° (R)") — never
+    # reading an ABV, an age ("12 YO") or a brand number ("Licor 43") as a qty.
+    _qhead = _YEAR_TOK.sub(" ", _SIZE_TOK.sub(" ", _ABV_TOK.sub(" ", head)))
+    _qhead = re.sub(r"\([^)]*\)\s*$", " ", _qhead)         # trailing "(R)" / "(GB)"
+    _qhead = re.sub(r"[|/]\s*\d{1,3}\s*$", " ", _qhead)    # trailing grid artifact "| 1"
+    _qm = re.search(r"(?<!\d)(\d{1,6})\s*$", _qhead.rstrip(" .,:-|[]'`€"))
+    qty = int(_qm.group(1)) if _qm else None
+    # Product name: keep the source wording (size/ABV retained, as validated) and
+    # strip only the trailing count and a trailing currency glyph.
+    _nm = re.search(r"(?<!\d)\d{1,6}\s*$", head.rstrip(" .,:-|[]'`€"))
+    product = (head[:_nm.start()] if _nm else head).strip(" .,:-|[]'`")
+    product = re.sub(r"\s*€\s*$", "", product)            # drop trailing currency glyph
     product = re.sub(r"\s{2,}", " ", product).strip(" .,:-|[]'`")
     if len(product) < 3:
         return None
@@ -334,17 +354,58 @@ def extract_priced_text_offers(text: str) -> list:
     return offers
 
 
+def _same_commercial_offer(a: dict, b: dict) -> bool:
+    """True ONLY when two offers are confidently the SAME commercial line — same
+    product name AND a shared price with no conflicting price, and no conflicting
+    quantity or volume. Anything less — a differing price/quantity/volume, or a
+    price basis that cannot be compared (one per-bottle, one per-case) — is a
+    DISTINCT offer and must be kept for review, never silently collapsed by name
+    alone (Samuel round-12.1 §1: two 'Falcon Gin' lines, 120@12.50 vs 150@16.50)."""
+    if _txt_name_key(a) != _txt_name_key(b):
+        return False
+    shared = conflict = False
+    for k in ("price_per_unit", "price_per_case"):
+        av, bv = a.get(k), b.get(k)
+        if isinstance(av, (int, float)) and isinstance(bv, (int, float)):
+            if abs(round(av, 2) - round(bv, 2)) < 0.01:
+                shared = True
+            else:
+                conflict = True
+    if conflict or not shared:        # prices disagree, or no comparable price → distinct
+        return False
+    for k in ("quantity_bottles", "quantity_case", "unit_volume_ml"):
+        av, bv = a.get(k), b.get(k)
+        if (isinstance(av, (int, float)) and isinstance(bv, (int, float))
+                and abs(float(av) - float(bv)) > 0.01):
+            return False
+    return True
+
+
 def reconcile_mixed_pdf(ocr_offers: list, text: str):
     """Reconcile image-table OCR offers with readable priced text-layer offers
-    from the SAME PDF (Samuel round-12 §1). Returns
+    from the SAME PDF (Samuel round-12 §1, hardened round-12.1). Returns
     (merged_offers, n_text_added, completeness_warning_or_None):
-      • text offers that duplicate an OCR row (same normalised name) are dropped;
+      • a text offer is dropped ONLY when it is confidently the same commercial
+        line as an OCR row (same name AND matching price/quantity/volume);
+      • a text offer that shares a name but differs on price, quantity or volume
+        is KEPT and flagged so the reviewer sees both — different commercial
+        conditions are never silently discarded;
       • a completeness warning is raised when a priced text line was detected but
         could not be parsed into an offer, so nothing priced is silently lost."""
     text_offers = extract_priced_text_offers(text)
-    ocr_keys = {_txt_name_key(o) for o in (ocr_offers or [])}
-    added = [t for t in text_offers if _txt_name_key(t) not in ocr_keys]
-    merged = list(ocr_offers or []) + added
+    ocr = list(ocr_offers or [])
+    added = []
+    for t in text_offers:
+        if any(_same_commercial_offer(o, t) for o in ocr):
+            continue  # a confirmed duplicate of an image-table row — drop
+        if any(_txt_name_key(o) == _txt_name_key(t) for o in ocr):
+            # same product name, different conditions → keep BOTH, flag for review
+            t.setdefault("error_flags", []).append(
+                "same product name as an image-table offer but different "
+                "price/quantity/volume — both kept for review")
+            t["needs_manual_review"] = True
+        added.append(t)
+    merged = ocr + added
     detected = sum(1 for ln in (text or "").splitlines()
                    if len(ln.strip()) >= 8 and not _TXT_SKIP_RE.search(ln)
                    and _TXT_PRICE_RE.search(ln))

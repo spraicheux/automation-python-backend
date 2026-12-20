@@ -1405,6 +1405,35 @@ def extract_structured_products(file_path: str,
                     colmap[_nb] = "_quantity"
                     break
 
+        # Bottles-per-case column with a bare "Bottle(s)" header (Samuel
+        # round-12.1 §2): PRICELIST OFFERS UPDATED states the pack size in a
+        # column simply headed "bottle" (value 6, or 50 for a collector trunk),
+        # which no synonym maps because "bottle" alone is ambiguous. Detect it
+        # deterministically — an UNMAPPED numeric column on a drinks sheet whose
+        # header is exactly a bottle/pack word and whose values are small whole
+        # numbers (a pack size, never a 700 ml bottle volume) — so packaging is
+        # captured for every row, not left blank.
+        if _is_drinks and "units_per_case" not in colmap.values():
+            _PACK_HDRS = {"bottle", "bottles", "btl", "btls", "btl/cs",
+                          "bottles per cs"}
+            for _pc in range(1, _max_col + 1):
+                if _pc in colmap:
+                    continue
+                if _norm(ws.cell(row=header_row, column=_pc).value) not in _PACK_HDRS:
+                    continue
+                _ok = _ptot = 0
+                for _rr in _sample_rows:
+                    _v = ws.cell(row=_rr, column=_pc).value
+                    if _v in (None, ""):
+                        continue
+                    _ptot += 1
+                    if (isinstance(_v, (int, float)) and not isinstance(_v, bool)
+                            and 1 <= _v <= 120 and float(_v).is_integer()):
+                        _ok += 1
+                if _ptot and _ok >= max(1, _ptot * 0.6):
+                    colmap[_pc] = "units_per_case"
+                    break
+
         for r in range(header_row + 1, _max_row + 1):
             prod: Dict[str, Any] = {}
             qty_val: Optional[float] = None
@@ -1973,6 +2002,44 @@ def extract_structured_products(file_path: str,
                         (prod.get("commercial_conditions") + " | " + _mnote)
                         if prod.get("commercial_conditions") else _mnote)
                     prod["needs_manual_review"] = True
+
+            # ── Case/bottle price inconsistency & collector sets (round-12.1 §2) ──
+            # With a known pack size the case price should be ≈ bottle price ×
+            # bottles-per-case. When the two prices are IDENTICAL despite >1
+            # bottle per case (Glenfarclas Family Cask Trunk: 50 bottles, case
+            # and bottle both €63,500), or the ratio is wildly off, the
+            # packaging/pricing is suspect — flag for review so a wrong per-unit
+            # figure never enters a trusted comparison. A named collector / set /
+            # trunk is unusual packaging and is flagged for a human eye too.
+            _upc = prod.get("units_per_case")
+            _ppc = prod.get("price_per_case")
+            _ppu = prod.get("price_per_unit")
+            if (isinstance(_upc, (int, float)) and _upc and _upc > 1
+                    and isinstance(_ppc, (int, float)) and _ppc
+                    and isinstance(_ppu, (int, float)) and _ppu):
+                _expected = _ppu * _upc
+                if abs(_ppc - _ppu) < 0.01 or abs(_ppc - _expected) > 0.25 * _expected:
+                    flags = prod.setdefault("error_flags", [])
+                    _msg = (f"case price ({_ppc:g}) and bottle price ({_ppu:g}) are "
+                            f"inconsistent with {int(_upc)} bottles per case — "
+                            f"verify packaging/pricing before comparison")
+                    if _msg not in flags:
+                        flags.append(_msg)
+                    prod["needs_manual_review"] = True
+            # Collector / set on a DRINKS sheet only (a coffret, trunk or gift set
+            # of spirits is unusual packaging whose per-bottle price is not
+            # comparable; a cosmetics "gift set" is ordinary and already reviewed,
+            # so it is not re-flagged here).
+            _nmlow = (prod.get("product_name") or "").lower()
+            if _is_drinks and any(w in _nmlow for w in ("collector", "trunk",
+                                                        "gift set", "set of",
+                                                        "coffret")):
+                flags = prod.setdefault("error_flags", [])
+                _msg = ("collector / set item — unusual packaging; verify pack "
+                        "size and pricing before comparison")
+                if _msg not in flags:
+                    flags.append(_msg)
+                prod["needs_manual_review"] = True
 
             # ── Supplier from the sheet title row (no supplier column) ─────
             if sheet_supplier and not prod.get("supplier_name"):
