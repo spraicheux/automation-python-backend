@@ -266,6 +266,221 @@ def _txt_name_key(o: dict) -> str:
     return re.sub(r"[^a-z0-9]", "", (o.get("product_name") or "").lower())
 
 
+# Email-exported offer PDFs state each offer as a MULTI-LINE block, not one line:
+#   <product name, 1-2 lines>
+#   12/70/40  REF T1        (pack / size-cl / abv%  [GBX] [N]RF  T1|T2)
+#   Exworks Loendersloot
+#   Leadtime: On Stock
+#   85                      (stock, bottles)
+#   € 20,15                 (price per bottle)
+#   € 241,80                (price per case = pack x bottle)
+# The line parser needs the name AND price on ONE line, so these were lost whole
+# (Samuel 2026-12-24 RC-2: WHISKY SPECIALS, 0 saved). Anchor on the
+# pack/size/abv + T1|T2 line; take the name from the lines just above and the
+# €-price pair just below. Review-gated; a block that does not read cleanly is
+# skipped, never guessed.
+_BLOCK_ANCHOR = re.compile(
+    r"^\s*(\d{1,3})\s*/\s*(\d{2,4})\s*/\s*(\d{1,2})(?:[.,]\d)?\s+[A-Za-z ]*?\b(T[12])\b")
+_EUR_AMT = re.compile(r"€\s*(\d{1,4})[.,](\d{2})\b")
+_BARE_INT = re.compile(r"^\s*(\d{1,6})\s*$")
+_LEADTIME = re.compile(r"^\s*lead\s*time\b", re.IGNORECASE)
+# A price-column HEADER row ("€/BTL  €/CASE", "EUR / case") — never part of a name.
+_PRICE_HEADER_RE = re.compile(
+    r"(?:€|\beur\b|\beuro\b)\s*/\s*(?:btl|bottle|case|cs)|/\s*(?:btl|case)\b", re.IGNORECASE)
+# A bare column LABEL that is not a product name.
+_LABEL_WORDS_RE = re.compile(
+    r"(?:price|net\s*price|euro|eur|usd|packing|pack|quantity|qty|stock|"
+    r"lead\s*time|leadtime|terms?|delivery|moq|availability|validity|incoterm|"
+    r"btl|bottle|bottles|case|cases|carton|total|product|description)")
+# A labelled-field offer block: "Price: $675/case" with Packing/Quantity/Terms
+# siblings and the product name on the line just above (the Hibiki format).
+_PRICE_LABEL_RE = re.compile(r"^\s*(?:net\s+)?price\s*[:\-]\s*(.+)", re.IGNORECASE)
+_FIELD_LABEL_RE = re.compile(
+    r"^\s*(?:price|packing|pack|quantity|qty|stock|lead\s*time|leadtime|terms?|"
+    r"delivery|moq|availability|validity|incoterm|size|abv)\s*[:\-]", re.IGNORECASE)
+_PACKING_RE = re.compile(r"(\d{1,3})\s*[x×]\s*(\d+(?:[.,]\d+)?)\s*(cl|ml|l)\b", re.IGNORECASE)
+_BOILER_RE = re.compile(
+    r"\b(dear|regards|thanks?|thank you|please|we are|we'?re pleased|offer the|"
+    r"let us know|best|kind regards|sincerely|whatsapp|mobile|email|remove)\b",
+    re.IGNORECASE)
+
+
+def extract_priced_text_blocks(text: str) -> list:
+    """Multi-line offer blocks from a PDF text layer, anchored on the
+    pack/size/abv + T1|T2 line. Returns review-gated raw dicts; [] when the text
+    has no such block."""
+    lines = [ln.strip() for ln in (text or "").splitlines()]
+    offers = []
+    for i, ln in enumerate(lines):
+        m = _BLOCK_ANCHOR.match(ln)
+        if not m:
+            continue
+        pack = int(m.group(1))
+        size_cl = float(m.group(2))
+        abv = float(m.group(3))
+        customs = m.group(4).upper()
+        # Name: up to 3 name-ish lines immediately above (stop at a price / bare
+        # count / leadtime / incoterm / the previous block's anchor / a blank).
+        name_parts = []
+        j = i - 1
+        while j >= 0 and len(name_parts) < 3:
+            p = lines[j]
+            if (not p or _EUR_AMT.search(p) or _BARE_INT.match(p) or _LEADTIME.match(p)
+                    or _BLOCK_ANCHOR.match(p) or _TXT_INCO_RE.match(p)
+                    or _PRICE_HEADER_RE.search(p)
+                    or not re.search(r"[A-Za-z]", p)):
+                break
+            name_parts.insert(0, p)
+            j -= 1
+        name = re.sub(r"\s{2,}", " ", " ".join(name_parts)).strip(" .,:;-|")
+        if len(name) < 3:
+            continue
+        # Below the anchor: a bare stock count, an incoterm/location, then the
+        # €-price pair (first = per bottle, second = per case).
+        qty = inco = loc = None
+        euros = []
+        k = i + 1
+        while k < len(lines) and k <= i + 8 and len(euros) < 2:
+            p = lines[k]
+            if not p:
+                k += 1
+                continue
+            if _BLOCK_ANCHOR.match(p):
+                break
+            found = _EUR_AMT.findall(p)
+            if found:
+                for a, b in found:
+                    euros.append(float(f"{a}.{b}"))
+            elif _BARE_INT.match(p) and qty is None and not euros:
+                qty = int(_BARE_INT.match(p).group(1))
+            elif not inco:
+                im = _TXT_INCO_RE.search(p)
+                if im:
+                    inco, loc = im.group(1).upper(), im.group(2) or None
+            k += 1
+        if not euros:
+            continue
+        unit = euros[0]
+        case = euros[1] if len(euros) > 1 else None
+        o = {"product_name": name, "units_per_case": float(pack),
+             "unit_volume_ml": size_cl * 10, "alcohol_percent": abv,
+             "custom_status": customs, "currency": "EUR", "price_per_unit": unit,
+             "needs_manual_review": True, "_structured_row": True,
+             "source_type": "pdf_text",
+             "error_flags": ["extracted deterministically from a multi-line PDF "
+                             "text offer block — verify before trading"]}
+        # Keep the per-case price only when it corroborates pack x bottle; an
+        # inconsistent second amount is left out for review, never stored wrong.
+        if case is not None and abs(case - pack * unit) <= max(0.5, pack * unit * 0.05):
+            o["price_per_case"] = case
+        if qty is not None:
+            o["quantity_bottles"] = qty
+        if inco:
+            o["incoterm"] = inco
+        if loc:
+            o["location"] = loc
+        offers.append(o)
+    return offers
+
+
+def extract_labeled_offer_blocks(text: str) -> list:
+    """Labelled-field offer blocks: a product name followed by "Price: …" with
+    optional "Packing: 12 x 70 cl", "Quantity: 300 cases", "Terms: EXW …" siblings
+    (Samuel 2026-12-24 RC-2, Offers Hibiki — the line parser read these as a row
+    named "Price"). Review-gated raw dicts; [] when the text has no such block."""
+    lines = [ln.strip() for ln in (text or "").splitlines()]
+    offers = []
+    for i, ln in enumerate(lines):
+        pm = _PRICE_LABEL_RE.match(ln)
+        if not pm:
+            continue
+        price_str = pm.group(1)
+        amtm = re.search(r"(€|£|\$|\beur\b|\busd\b|\bgbp\b)\s*([\d.,]+)"
+                         r"|([\d.,]+)\s*(€|£|\$|\beur\b|\busd\b|\bgbp\b)",
+                         price_str, re.IGNORECASE)
+        if not amtm:
+            continue
+        cur_tok = (amtm.group(1) or amtm.group(4) or "").lower()
+        amt_str = amtm.group(2) or amtm.group(3) or ""
+        try:
+            price = float(amt_str.replace(".", "").replace(",", ".")) if amt_str.count(",") == 1 and amt_str.count(".") > 0 \
+                else float(amt_str.replace(",", "."))
+        except ValueError:
+            continue
+        if price <= 0:
+            continue
+        currency = _TXT_CUR.get(cur_tok) or {"€": "EUR", "$": "USD", "£": "GBP"}.get(cur_tok)
+        basis_m = re.search(r"/\s*(case|cs|carton|bottle|btl|unit|piece|pc|each)\b"
+                            r"|per\s+(case|cs|carton|bottle|btl|unit|piece|pc)\b",
+                            price_str, re.IGNORECASE)
+        basis = (basis_m.group(1) or basis_m.group(2)).lower() if basis_m else None
+        # Name: nearest preceding non-label, non-boilerplate line with letters.
+        name = None
+        j = i - 1
+        while j >= 0 and i - j <= 5:
+            p = lines[j]
+            if not p:
+                break
+            if _FIELD_LABEL_RE.match(p):
+                j -= 1
+                continue
+            if re.search(r"[A-Za-z]", p) and not _BOILER_RE.search(p) and len(p) >= 3:
+                name = p
+            break
+        if not name:
+            continue
+        name = re.sub(r"\s{2,}", " ", name).strip(" .,:;-|")
+        # Siblings within the block window (the next few lines): packing, qty, terms.
+        pack = size_ml = qty = qunit = inco = loc = None
+        for k in range(max(0, i - 3), min(len(lines), i + 5)):
+            p = lines[k]
+            packm = _PACKING_RE.search(p)
+            if packm and pack is None:
+                pack = int(packm.group(1))
+                _v = float(packm.group(2).replace(",", ".")); _u = packm.group(3).lower()
+                size_ml = _v * 1000 if _u == "l" else _v * 10 if _u == "cl" else _v
+            qm = re.match(r"^\s*(?:quantity|qty)\s*[:\-]\s*([\d,\.]+)\s*(cases?|bottles?|btls?|pcs?|pieces?)?",
+                          p, re.IGNORECASE)
+            if qm and qty is None:
+                try:
+                    qty = int(qm.group(1).replace(",", "").replace(".", ""))
+                    qunit = (qm.group(2) or "").lower()
+                except ValueError:
+                    qty = None
+            tm = re.match(r"^\s*(?:terms?|delivery)\s*[:\-]\s*(.+)", p, re.IGNORECASE)
+            if tm and inco is None:
+                im = _TXT_INCO_RE.search(tm.group(1))
+                if im:
+                    inco, loc = im.group(1).upper(), im.group(2) or None
+        flags = ["extracted deterministically from a labelled-field PDF text offer "
+                 "block — verify before trading"]
+        if not currency:
+            flags.append("currency not confirmed from the text")
+        o = {"product_name": name, "needs_manual_review": True, "error_flags": flags,
+             "_structured_row": True, "source_type": "pdf_text"}
+        if currency:
+            o["currency"] = currency
+        if basis in ("case", "cs", "carton"):
+            o["price_per_case"] = price
+        else:
+            o["price_per_unit"] = price
+        if pack:
+            o["units_per_case"] = float(pack)
+        if size_ml:
+            o["unit_volume_ml"] = size_ml
+        if qty is not None:
+            if qunit.startswith(("case", "carton")):
+                o["quantity_case"] = qty
+            elif qunit.startswith(("bottle", "btl")):
+                o["quantity_bottles"] = qty
+        if inco:
+            o["incoterm"] = inco
+        if loc:
+            o["location"] = loc
+        offers.append(o)
+    return offers
+
+
 def extract_priced_text_offers(text: str) -> list:
     """Deterministically extract natural-language priced offer lines from a PDF's
     text layer (e.g. "ZEPHYR Gin 70cl 40% - 150 bottles - EUR 12.50 per bottle
@@ -325,6 +540,12 @@ def extract_priced_text_offers(text: str) -> list:
         name = re.sub(r"\s{2,}", " ", name).strip(" .,:;-|")
         if len(name) < 3 or not re.search(r"[A-Za-z]", name):
             continue
+        # The "name" is only a column LABEL, not a product — a labelled field line
+        # like "Price: $675/case" leaves name="Price" (Samuel 2026-12-24 RC-2:
+        # Offers Hibiki, 3 rows all named "Price"). Those blocks are read by
+        # extract_labeled_offer_blocks instead; drop the label here.
+        if _LABEL_WORDS_RE.fullmatch(name.strip().lower()):
+            continue
         flags = ["extracted deterministically from readable PDF text in a mixed "
                  "image/text document — verify before trading"]
         if not currency:
@@ -351,6 +572,16 @@ def extract_priced_text_offers(text: str) -> list:
         if loc:
             o["location"] = loc
         offers.append(o)
+    # Merge the MULTI-LINE offer blocks the per-line scan above cannot see:
+    # pack/size/abv-anchored blocks (WHISKY) and labelled-field blocks
+    # (name / Packing: / Price: / … — Hibiki). Deduped by name + prices.
+    _seen = {(_txt_name_key(o), o.get("price_per_unit"), o.get("price_per_case"))
+             for o in offers}
+    for b in extract_priced_text_blocks(text) + extract_labeled_offer_blocks(text):
+        key = (_txt_name_key(b), b.get("price_per_unit"), b.get("price_per_case"))
+        if key not in _seen:
+            _seen.add(key)
+            offers.append(b)
     return offers
 
 

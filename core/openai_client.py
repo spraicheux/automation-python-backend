@@ -78,9 +78,36 @@ def usage_finish(job_id: str) -> Dict[str, Any]:
     acc["pricing_per_million_usd"] = _PRICE_PER_M
     return acc
 
+def _current_job_cost_usd() -> float:
+    """AI cost accumulated for the job currently being metered (0 when none)."""
+    jid = _USAGE_CURRENT_JOB
+    acc = _USAGE_ACC.get(jid) if jid else None
+    if not acc:
+        return 0.0
+    c = 0.0
+    for m, b in acc.get("by_model", {}).items():
+        pin, pout = _PRICE_PER_M.get(m, _PRICE_PER_M["gpt-4o"])
+        c += b["prompt_tokens"] / 1_000_000 * pin + b["completion_tokens"] / 1_000_000 * pout
+    return c
+
+
 # Install the metering wrapper once, so all ~9 call sites are covered with no edits.
+# It also enforces the in-flight AI spend cap (Samuel workstream F): once a document's
+# accumulated AI cost reaches AI_SPEND_CAP_USD, the next call is refused so spend can
+# never run past the cap. The cap is OFF by default, so default behaviour is unchanged.
 _orig_chat_create = client.chat.completions.create
 async def _metered_chat_create(*args, **kwargs):
+    try:
+        from core.cost_guard import cap_usd, AICostCapExceeded
+        _cap = cap_usd()
+    except Exception:
+        _cap = 0.0
+    if _cap > 0:
+        _spent = _current_job_cost_usd()
+        if _spent >= _cap:
+            logger.warning(f"[cost_guard] AI spend cap ${_cap:.2f} reached "
+                           f"(${_spent:.2f} this document) — refusing further AI calls")
+            raise AICostCapExceeded(_spent, _cap)
     resp = await _orig_chat_create(*args, **kwargs)
     try:
         _usage_record(kwargs.get("model"), getattr(resp, "usage", None))
@@ -2868,6 +2895,35 @@ async def extract_from_file(file_path: str, content_type: str) -> Dict[str, Any]
                 # per-batch processing below completely unchanged. asyncio.gather
                 # preserves input order, so products aggregate exactly as the old
                 # one-batch-at-a-time loop — only the dead wait time is removed.
+                # ── AI cost guardrail (Samuel workstream F) ──────────────────
+                # Estimate this document's AI cost from its batch count and surface
+                # it. If the estimate exceeds the per-document cap, skip the AI
+                # fallback and flag the file for a manual decision — so a single
+                # unrecognised spreadsheet can never consume the budget silently
+                # (PRICELISTOFFERS cost $8.53 before the test's manual cap stopped
+                # it; it is now read deterministically for $0).
+                from core import cost_guard as _cost_guard
+                _n_ai_batches = max(0, (total_rows - _product_batch_start + batch_size - 1) // batch_size)
+                _cg_ok, _cg_est, _cg_cap, _cg_why = _cost_guard.preflight(_n_ai_batches)
+                logger.info(f"[extract_from_file] AI cost pre-flight: {_n_ai_batches} "
+                            f"batch(es), estimate ${_cg_est:.2f} — {_cg_why}")
+                if not _cg_ok:
+                    logger.warning(f"[extract_from_file] AI fallback SKIPPED — {_cg_why}")
+                    return {
+                        'products': [{
+                            'product_name': '⚠ AI cost cap — document not auto-processed',
+                            'needs_manual_review': True,
+                            'error_flags': [f"AI fallback skipped: {_cg_why}. Review the "
+                                            f"document manually or raise AI_SPEND_CAP_USD; "
+                                            f"no AI spend was incurred."],
+                            '_structured_row': True,
+                            'source_type': 'cost_cap',
+                        }],
+                        'total_products': 1,
+                        '_ai_cost_estimate_usd': _cg_est,
+                        '_ai_cost_cap_usd': _cg_cap,
+                    }
+
                 _xlsx_concurrency = max(1, int(os.getenv("EXTRACT_XLSX_CONCURRENCY", "6")))
                 _xlsx_sem = asyncio.Semaphore(_xlsx_concurrency)
 
