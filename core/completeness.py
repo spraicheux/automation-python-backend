@@ -23,7 +23,21 @@ so callers can log the provenance of the number.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Optional
+
+
+def honest_completion_status(status: Optional[str],
+                             import_incomplete: Optional[bool]) -> str:
+    """One truthful completion label that reconciles the processing status with the
+    completeness self-check. A finished job whose source dropped rows
+    (import_incomplete) must NEVER be reported as plainly "done"/"completed" — it is
+    "done_incomplete" (Samuel 2026-12-24 RC-5: 8 documents were labelled completed
+    while carrying import_incomplete=True). Any non-finished status is returned
+    unchanged."""
+    s = (status or "").strip().lower()
+    if import_incomplete and s in ("done", "completed", "complete"):
+        return "done_incomplete"
+    return status or ""
 
 
 # Header-cell tokens we recognise as product-name signals across the

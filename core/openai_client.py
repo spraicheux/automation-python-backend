@@ -4586,23 +4586,54 @@ def clean_product_data(product: dict) -> dict:
                         )
                         cleaned_product['price_per_unit'] = calculated_ppu
                 else:
-                    # Meaningful discrepancy — explicitly quoted bottle price
-                    # differs from case/units. Preserve BOTH; flag for review.
-                    logger.warning(
-                        f"[clean_product_data] PRICE CALC: ppu ({ppu}) ≠ ppc/units "
-                        f"({calculated_ppu}); diff {_diff:.4f} > {PPU_ROUNDING_TOLERANCE} "
-                        f"— preserving explicit ppu; flagged for review"
-                    )
-                    _flags = cleaned_product.get('error_flags') or []
-                    _msg = (
-                        f"price_per_unit ({ppu}) ≠ price_per_case/units_per_case "
-                        f"({calculated_ppu}); source may give a case discount or a "
-                        f"different quoted bottle price — both preserved for review"
-                    )
-                    if _msg not in _flags:
-                        _flags.append(_msg)
-                        cleaned_product['error_flags'] = _flags
-                    cleaned_product['needs_manual_review'] = True
+                    # A per-unit price that is a clean power of ten (×10/×100/
+                    # ×1000) ABOVE the case-implied unit price is a dropped-decimal
+                    # typo, not a case discount: the case price and the pack size
+                    # corroborate the true magnitude. Repair it deterministically
+                    # from the case price (Samuel 2026-12-24 RC-3: Bulldog Gin stored
+                    # EUR 1095/bottle for EUR 10.95 — case EUR 65.70 ÷ 6 = 10.95 — and
+                    # the row was flagged but kept the wrong figure). A genuine case
+                    # discount gives a ratio near 1, never a power of ten, so it still
+                    # falls through to the preserve-both-and-flag path below.
+                    _scale = float(ppu) / calculated_ppu if calculated_ppu else 0.0
+                    _pow10 = next((_p for _p in (10.0, 100.0, 1000.0)
+                                   if abs(_scale - _p) <= _p * 0.005), None)
+                    if _pow10 is not None:
+                        logger.warning(
+                            f"[clean_product_data] PRICE CALC (decimal-scale repair): "
+                            f"price_per_unit {ppu} is ×{_pow10:g} the case-implied "
+                            f"{calculated_ppu} ({ppc}/{units}) — correcting to "
+                            f"{calculated_ppu}")
+                        cleaned_product['price_per_unit'] = calculated_ppu
+                        _flags = cleaned_product.get('error_flags') or []
+                        _msg = (
+                            f"price_per_unit corrected from {ppu} to {calculated_ppu}: "
+                            f"a ×{_pow10:g} decimal-scale error — the quoted per-bottle "
+                            f"price was that many times the case price ({ppc}) divided "
+                            f"by the pack ({units}); corrected from the corroborating "
+                            f"case price")
+                        if _msg not in _flags:
+                            _flags.append(_msg)
+                            cleaned_product['error_flags'] = _flags
+                        cleaned_product['needs_manual_review'] = True
+                    else:
+                        # Meaningful discrepancy — explicitly quoted bottle price
+                        # differs from case/units. Preserve BOTH; flag for review.
+                        logger.warning(
+                            f"[clean_product_data] PRICE CALC: ppu ({ppu}) ≠ ppc/units "
+                            f"({calculated_ppu}); diff {_diff:.4f} > {PPU_ROUNDING_TOLERANCE} "
+                            f"— preserving explicit ppu; flagged for review"
+                        )
+                        _flags = cleaned_product.get('error_flags') or []
+                        _msg = (
+                            f"price_per_unit ({ppu}) ≠ price_per_case/units_per_case "
+                            f"({calculated_ppu}); source may give a case discount or a "
+                            f"different quoted bottle price — both preserved for review"
+                        )
+                        if _msg not in _flags:
+                            _flags.append(_msg)
+                            cleaned_product['error_flags'] = _flags
+                        cleaned_product['needs_manual_review'] = True
 
     ppu = cleaned_product.get('price_per_unit')
     ppc = cleaned_product.get('price_per_case')

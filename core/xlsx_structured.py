@@ -202,6 +202,15 @@ _FIELD_SYNONYMS: Dict[str, str] = {
     "remarks": "notes",
     "supplier reference": "supplier_reference", "supplier ref": "supplier_reference",
     "reference": "supplier_reference", "product reference": "product_reference",
+    # A "Product Ref." / "Product Ref.Nr." column is the item REFERENCE, never the
+    # product NAME. Without these exact keys the generic "product" startswith alias
+    # grabbed "product ref nr" as product_name and, being an earlier column, stole
+    # the name from the real DESCRIPTION column — leaving product_name empty (Samuel
+    # 2026-12-24: Arabian Fragrance, 361 rows with no name). Exact keys short-circuit
+    # the startswith fallback.
+    "product ref": "product_reference", "product ref nr": "product_reference",
+    "product ref no": "product_reference", "product ref number": "product_reference",
+    "product refnr": "product_reference", "product reference nr": "product_reference",
     # "SKU" is ambiguous: a reference when a real product column exists, but the
     # product NAME when it is the only name-ish column (Samuel round-11, OFFER DAP
     # Loendersloot — the SKU column holds "BALVENIE 12Y/O…"). Resolve like "Item".
@@ -242,6 +251,51 @@ _MULTIWORD_PLACES = {
     ("san", "francisco"), ("cape", "town"), ("abu", "dhabi"), ("kuala", "lumpur"),
     ("port", "said"), ("ho", "chi"), ("rio", "de"),
 }
+
+
+# A title/header row that names the supplier often trails the document TYPE and a
+# date ("PREMIUM BRANDS   LAST UPDATED PRICE OFFERS", "… stock and pricelist
+# 2026.12.17") or carries the address on following lines. _clean_supplier keeps the
+# company name alone (Samuel 2026-12-24 workstream D).
+_SUPPLIER_STRIP_RE = re.compile(
+    r"\s*(?:[-–—]\s*)?(?:(?:last\s+)?updated\s+price\s+offers?|new\s+updated\s+offers?"
+    r"|price\s+offers?|special\s+offers?|hot\s+offers?|offers?"
+    r"|stock\s*(?:and|&)?\s*price\s*list|price\s*list|pricelist|stock\s*list"
+    r"|stock\s+circular|circular|cataloque|catalogue|catalog)\b.*$",
+    re.IGNORECASE)
+_SUPPLIER_DATE_RE = re.compile(
+    r"\s*(?:[-–—]\s*)?(?:\d{4}[./-]\d{1,2}[./-]\d{1,2}"
+    r"|\d{1,2}[./-]\d{1,2}[./-]\d{2,4})\s*$")
+# Strong legal / trade-company forms — a candidate carrying one is a seller, not a
+# brand (so "DnA Trade SRL" is preferred over the brand "CAUDALIE" in the title).
+_COMPANY_FORM_RE = re.compile(
+    r"(?:\b(?:ltd|limited|llc|inc|gmbh|kft|oy|ab|nv|bv|bvba|sarl|sprl"
+    r"|trading|trade|traders|distribution|distributors?|import|export"
+    r"|wholesale|merchants?|import\s*export)\b"
+    r"|\bs\.?\s?r\.?\s?l\b|\bs\.?\s?p\.?\s?a\b|\bs\.?\s?a\b)",
+    re.IGNORECASE)
+
+
+def _clean_supplier(raw: Any) -> Optional[str]:
+    """First line / first '|' segment of a supplier string, with a trailing
+    document-type phrase ('… PRICE OFFERS') and date stripped. None if nothing
+    name-like remains."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    s = s.split("\n")[0].split("|")[0].strip()
+    s = _SUPPLIER_DATE_RE.sub("", s)
+    s = _SUPPLIER_STRIP_RE.sub("", s).strip(" -–—|.,")
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    return s if len(s) >= 3 and re.search(r"[A-Za-z]", s) else None
+
+
+def _looks_like_company(s: Any) -> bool:
+    """True when the string carries a legal/trade company form — a seller name,
+    as opposed to a bare product brand."""
+    return bool(s and _COMPANY_FORM_RE.search(str(s)))
 
 
 def _trim_location(value: str) -> str:
@@ -479,6 +533,70 @@ def _detect_header_row(ws, scan: int = 12,
             best = (r, colmap)
             best_score = score
     return best
+
+
+# Column tokens for the "PREMIUM BRANDS" multi-currency price list
+# (PRICELISTOFFERS.xlsx): a header row "cases · product · bottl · cont. · alch ·
+# details" whose price is split across per-ROW currency LABELS — each data row
+# reads "… Jpy <amt> Usd <amt> Euro <amt> <stock>". The generic header detector
+# sees only "product" (score 1) and leaves the whole sheet to the LLM, which then
+# mislabels the JPY amount as EUR (Samuel 2026-12-24: Aalborg "EUR 7622.16" was the
+# JPY value; 747 priced lines cost $8.53 on the AI path). EUR is the authoritative
+# currency and its amount is PER CASE — verified against the recognised sister file
+# PRICELIST OFFERS UPDATED.xlsx (same products: Euro ÷ bottls == that file's
+# per-unit price, e.g. Aalborg Taffel 32.94/6 ≈ 5.25).
+_PBMC_HEADER_TOKENS = ("cases", "product", "bottl", "cont", "alch")
+
+
+def _detect_premium_multicurrency(ws, scan: int = 15
+                                  ) -> Optional[Tuple[int, Dict[int, str]]]:
+    """Recognise the PREMIUM BRANDS multi-currency price list and return
+    (header_row, colmap) with the EUR column taken as the authoritative PER-CASE
+    price (its amount is the cell AFTER the per-row 'Euro' label). Returns None for
+    any other sheet, so no normal file is affected."""
+    max_row = ws.max_row or 0
+    max_col = ws.max_column or 0
+    if max_row < 4 or max_col < 8:
+        return None
+    for r in range(1, min(scan, max_row) + 1):
+        toks: Dict[str, int] = {}
+        for c in range(1, max_col + 1):
+            n = _norm(ws.cell(row=r, column=c).value)
+            if not n:
+                continue
+            for key in ("cases", "product", "bottl", "cont", "alch", "details"):
+                if (n == key or n.startswith(key + " ") or n == key + "s"
+                        or (key in ("bottl", "cont", "alch") and n.startswith(key))):
+                    toks.setdefault(key, c)
+        if not all(k in toks for k in _PBMC_HEADER_TOKENS):
+            continue
+        # Confirm the per-row currency signature: a nearby data cell is the literal
+        # "euro"/"eur" followed by a numeric amount.
+        euro_amt_col = None
+        for rr in range(r + 1, min(r + 10, max_row) + 1):
+            for c in range(1, max_col):
+                if _norm(ws.cell(row=rr, column=c).value) in ("euro", "eur"):
+                    if _to_float(ws.cell(row=rr, column=c + 1).value) is not None:
+                        euro_amt_col = c + 1
+                        break
+            if euro_amt_col:
+                break
+        if not euro_amt_col:
+            continue
+        colmap: Dict[int, str] = {
+            toks["product"]: "product_name",
+            toks["bottl"]: "units_per_case",
+            toks["cont"]: "_size",
+            toks["alch"]: "alcohol_percent",
+            toks["cases"]: "_quantity",
+            euro_amt_col: "price_per_case",
+        }
+        if "details" in toks and toks["details"] not in colmap:
+            colmap[toks["details"]] = "notes"
+        logger.info(f"[xlsx_structured] sheet {ws.title!r}: PREMIUM BRANDS "
+                    f"multi-currency layout — EUR per-case at column {euro_amt_col}")
+        return (r, colmap)
+    return None
 
 
 _SIZE_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(l|cl|ml|litre|liter)\b", re.IGNORECASE)
@@ -1233,6 +1351,14 @@ def extract_structured_products(file_path: str,
         if only_sheets is not None and ws.title not in only_sheets:
             continue
         detected = _detect_header_row(ws, extra_synonyms=extra_synonyms)
+        _premium_layout = False
+        if not detected:
+            # Before leaving it to the LLM, try the PREMIUM BRANDS multi-currency
+            # layout (per-row Jpy/Usd/Euro labels) — a recognised layout the generic
+            # header detector scores too low (Samuel 2026-12-24, PRICELISTOFFERS).
+            detected = _detect_premium_multicurrency(ws)
+            if detected:
+                _premium_layout = True
         if not detected:
             # An unreadable PRODUCT sheet is NOT dropped silently here: the caller
             # checks unreadable_product_sheet_names() and routes those sheets to the
@@ -1276,6 +1402,12 @@ def extract_structured_products(file_path: str,
                         except ValueError:
                             pass
 
+        # The PREMIUM BRANDS layout states its prices in three currency columns
+        # (Jpy/Usd/Euro) per row; only the EUR column is mapped and it is the
+        # authoritative currency, so fill priced rows that name none of their own.
+        if _premium_layout and not sheet_price_currency:
+            sheet_price_currency = "EUR"
+
         # Supplier from a title row ABOVE the header ("Larch Pier Trading BV |
         # Stock circular LP-207") — the structured sheet has no supplier column
         # and the sender is not trusted as the supplier (Samuel 2026-11-20).
@@ -1285,36 +1417,45 @@ def extract_structured_products(file_path: str,
         # VH1201 / Dispatch", row 2 is "Supplier: Valehaven Merchants BV" — the
         # real company). Grabbing the first text cell mis-attributed every offer
         # to "Valehaven / VH1201 / Dispatch" (Samuel 2026-12-03, Best Prices).
+        _explicit_sup = None
+        _title_sup = None
         for _pr in range(1, header_row):
             for _pc in range(1, (ws.max_column or 1) + 1):
                 _v = ws.cell(row=_pr, column=_pc).value
                 if isinstance(_v, str) and _v.strip():
                     _ms = re.match(r"\s*(?:supplier|vendor|seller)\s*[:\-]\s*(.+)",
                                    _v.strip(), re.IGNORECASE)
-                    if _ms:
+                    if _ms and not _explicit_sup:
                         _sname = _ms.group(1).split("|")[0].strip()
                         if len(_sname) >= 3:
-                            sheet_supplier = _sname
-                            break
-            if sheet_supplier:
-                break
-        # Fallback: the title row above the header is the company itself ("Larch
-        # Pier Trading BV | Stock circular LP-207") — only when no explicit
-        # Supplier line exists.
-        if not sheet_supplier:
-            for _pr in range(1, header_row):
-                for _pc in range(1, (ws.max_column or 1) + 1):
-                    _v = ws.cell(row=_pr, column=_pc).value
-                    if isinstance(_v, str) and _v.strip():
+                            _explicit_sup = _sname
+                    elif _title_sup is None:
+                        # Candidate title/company row (skip pure document-type /
+                        # date / contact rows).
                         _cand = _v.split("|")[0].strip()
                         if (re.search(r"[A-Za-z]", _cand) and len(_cand) >= 3
                                 and not re.match(r"^\d", _cand)
-                                and not re.match(r"^(stock|price|availability|offer|date|contact|supplier|vendor|seller)\b",
+                                and not re.match(r"^(stock|price|availability|offer|date|contact|supplier|vendor|seller|new\s+updated|phone|tel|e-?mail|www|http)\b",
                                                   _cand, re.IGNORECASE)):
-                            sheet_supplier = _cand
-                            break
-                if sheet_supplier:
-                    break
+                            _title_sup = _cand
+            if _explicit_sup:
+                break
+        # Choose the supplier: an explicit "Supplier:" line wins; otherwise prefer a
+        # candidate that carries a company form (a real seller) over a bare brand —
+        # the worksheet TAB name is also considered, since a cosmetics list titled
+        # with the BRAND ("CAUDALIE") often names the seller only on the tab ("DnA
+        # Trade SRL") (Samuel 2026-12-24 workstream D). Everything is cleaned of a
+        # trailing document-type phrase / date.
+        _tab_sup = _clean_supplier(ws.title) if _looks_like_company(ws.title) else None
+        _title_clean = _clean_supplier(_title_sup) if _title_sup else None
+        if _explicit_sup:
+            sheet_supplier = _clean_supplier(_explicit_sup) or _explicit_sup.strip()
+        elif _title_clean and _looks_like_company(_title_clean):
+            sheet_supplier = _title_clean
+        elif _tab_sup:
+            sheet_supplier = _tab_sup
+        elif _title_clean:
+            sheet_supplier = _title_clean
 
         # Offer date from the circular's title row (no per-row date column) — a
         # stock/price list states its date once, above the table (Grey Inlet
@@ -1344,6 +1485,30 @@ def extract_structured_products(file_path: str,
         #     word column ("Cases") is the stock quantity.
         _is_drinks = "alcohol_percent" in set(colmap.values())
         _sample_rows = range(header_row + 1, min(header_row + 61, _max_row + 1))
+
+        # ── Per-piece (non-drinks) catalogue ──────────────────────────────────
+        # A cosmetics / fragrance / FMCG catalogue states ONE price per item: an
+        # EAN on every row, an available-quantity in pieces, NO pack/units-per-case
+        # column and NO separate case-price column, and it is not a drinks sheet.
+        # With no pack and no case price there is no "case" for the basis to be
+        # ambiguous about, so the single (basis-unknown) price column is
+        # unambiguously PER UNIT. Without this, "FINAL PRICE" / "EUR PRICE" mapped
+        # to the basis-unknown _price_value and was withheld + flagged, dropping
+        # every priced row at save (Samuel 2026-12-24: CAUDALIE 75 + Arabian
+        # Fragrance 361 EAN-coded per-piece lines lost). Drinks are deliberately
+        # excluded — a bare drinks price can still be per-case without a pack
+        # column, so their existing withhold-and-flag behaviour is unchanged.
+        _sheet_fields = set(colmap.values())
+        _per_piece_catalogue = (
+            not _is_drinks
+            and "ean_code" in _sheet_fields
+            and "units_per_case" not in _sheet_fields
+            and "price_per_case" not in _sheet_fields
+            and "_price_value" in _sheet_fields
+            and "price_per_unit" not in _sheet_fields)
+        if _per_piece_catalogue:
+            logger.info(f"[xlsx_structured] sheet {ws.title!r}: per-piece catalogue "
+                        f"(EAN + single price, no pack) — price read as per-unit")
 
         _sheet_size_unit: Dict[int, str] = {}
         for _sc, _sf in colmap.items():
@@ -1849,6 +2014,21 @@ def extract_structured_products(file_path: str,
                     if not prod.get("currency"):
                         prod["currency"] = (_mnu.group(1) or _mnu.group(2)).upper()
                     price_value = None
+            # Per-piece catalogue: the one price column is PER UNIT (see the
+            # sheet-level _per_piece_catalogue note). Resolve before the
+            # basis-ambiguity checks so the amount is kept, not withheld.
+            if (_per_piece_catalogue and price_value is not None
+                    and prod.get("price_per_unit") is None
+                    and prod.get("price_per_case") is None):
+                prod["price_per_unit"] = price_value
+                if not prod.get("currency"):
+                    # currency from the price column heading ("EUR PRICE"), else an
+                    # unambiguous €/ISO cell-format mask on the price cell.
+                    if sheet_price_currency:
+                        prod["currency"] = sheet_price_currency
+                    elif price_fmt_currency:
+                        prod["currency"] = price_fmt_currency
+                price_value = None
             if price_value is not None and not basis_ambiguous and _AMBIG_BASIS_RE.search(row_text):
                 basis_ambiguous = True
             # A bare price with NO currency AND no basis token is doubly
@@ -3234,7 +3414,7 @@ def unreadable_product_sheet_names(file_path: str) -> List[str]:
     for ws in wb.worksheets:
         if ws.max_row is None or ws.max_row < 2:
             continue
-        if _detect_header_row(ws):
+        if _detect_header_row(ws) or _detect_premium_multicurrency(ws):
             continue
         if _sheet_product_row_count(ws) >= 3:
             out.append(ws.title)

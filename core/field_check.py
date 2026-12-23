@@ -73,6 +73,16 @@ def check_field_accuracy(rows: List[Dict[str, Any]]) -> List[str]:
         if has_price and not cur:
             issues.append(f"{name}: has a price but no currency")
 
+        # A priced offer must name its SUPPLIER (seller). Without one the row can
+        # never enter a cross-supplier comparison, so it must be reviewed to
+        # attribute the seller — not silently left unflagged (Samuel 2026-12-24 §3:
+        # 52 priced rows had no identified supplier yet carried no review flag).
+        sup = str(r.get("supplier_name") or "").strip()
+        if has_price and (not sup or sup.lower() in (
+                "not found", "unknown", "n/a", "na", "none", "-")):
+            issues.append(f"{name}: no identified supplier — cannot enter "
+                          f"cross-supplier comparison; review to attribute the seller")
+
         # A currency with no price (and no amount retained as-quoted) is
         # invented — a genuinely price-less row carries no currency.
         if cur and not has_price and "as quoted" not in cc:

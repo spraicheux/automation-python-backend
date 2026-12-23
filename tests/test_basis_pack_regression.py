@@ -304,12 +304,15 @@ def test_review_gate_is_reader_agnostic():
     f = rows_to_flag([row], src)
     assert 0 in f and f[0]["neutralize_currency"] is True
 
-    # (b) A clearly-supported EUR row (source states "per case" + EUR) is NOT
-    # flagged — valid information is retained, zero false positive.
+    # (b) A clearly-supported EUR row (source states "per case" + EUR, and the
+    # seller is identified) is NOT flagged — valid information is retained, zero
+    # false positive. (A supplier is required so the row is genuinely complete:
+    # a priced row with no identified seller is now flagged — Samuel 2026-12-24.)
     src_ok = "Pier Lager 24 x 330 ml cans, 40 cases, EUR 10.00 per case, EXW NL"
     ok = {"brand": "Pier", "product_name": "Lager", "currency": "EUR",
           "price_per_case": 10.0, "price_per_unit": 0.42, "units_per_case": 24.0,
           "price_per_case_eur": 10.0, "quantity_case": 40.0,
+          "supplier_name": "Pier Trading BV",
           "commercial_conditions": "EUR 10.00 per case"}
     assert rows_to_flag([ok], src_ok) == {}
 

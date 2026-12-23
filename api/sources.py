@@ -45,7 +45,7 @@ async def openai_status(probe: bool = False):
 
 
 @router.get("/intake-status")
-async def intake_status(limit: int = 50):
+async def intake_status(limit: int = 50, db: Session = Depends(get_db)):
     """Live intake feed (Redis-backed): every inbound email/WhatsApp message the
     instant it arrives, with status received/queued → processing → done | failed
     and the error on failure. Lets the dashboard show a file immediately while
@@ -53,13 +53,33 @@ async def intake_status(limit: int = 50):
 
     Each row is enriched with ``ai_cost_usd`` — the exact AI cost of that file
     (0.0 for a no-AI Excel read, null when it was never metered) — so the cost
-    shows right on the import (Samuel point 6, 2026-12-08)."""
+    shows right on the import (Samuel point 6, 2026-12-08).
+
+    Each row is also reconciled against the completeness self-check: a finished file
+    that dropped source rows carries ``import_incomplete`` + the imported/expected
+    counts, and its ``completion_status`` is "done_incomplete", never a bare "done"
+    (Samuel 2026-12-24 RC-5 — a document that loses lines must not read completed)."""
     from core.intake_log import list_intakes
     from core import cost_ledger
+    from core.completeness import honest_completion_status
     items = list_intakes(limit=limit)
+    # Completeness per job, in one query (SourceFileDB owns import_incomplete).
+    job_ids = [it.get("job_id") for it in items if it.get("job_id")]
+    sf_by_job = {}
+    if job_ids:
+        for sf in (db.query(SourceFileDB)
+                   .filter(SourceFileDB.job_id.in_(job_ids)).all()):
+            sf_by_job[sf.job_id] = sf
     counts = {}
     for it in items:
-        counts[it.get("status")] = counts.get(it.get("status"), 0) + 1
+        sf = sf_by_job.get(it.get("job_id"))
+        incomplete = bool(getattr(sf, "import_incomplete", False)) if sf else False
+        it["import_incomplete"] = incomplete
+        if sf is not None:
+            it["imported_row_count"] = getattr(sf, "imported_row_count", None)
+            it["expected_row_count"] = getattr(sf, "expected_row_count", None)
+        it["completion_status"] = honest_completion_status(it.get("status"), incomplete)
+        counts[it["completion_status"]] = counts.get(it["completion_status"], 0) + 1
         try:
             it["ai_cost_usd"] = cost_ledger.file_cost(it.get("job_id"))
         except Exception:
