@@ -240,7 +240,10 @@ _TXT_CUR = {"€": "EUR", "eur": "EUR", "euro": "EUR", "euros": "EUR", "$": "USD
 _TXT_PRICE_RE = re.compile(
     r"(€|£|\$|\beur\b|\beuro\b|\beuros\b|\busd\b|\bus\$|\bgbp\b|\bhkd\b|\bhk\$|\bchf\b|\bsgd\b|\baed\b)"
     r"\s*([0-9]+(?:[.,][0-9]{1,2})?)"
-    r"|([0-9]+(?:[.,][0-9]{1,2})?)\s*"
+    # amount-then-currency: the amount must be a real price — a decimal, or >=2
+    # integer digits — and NOT glued to a preceding letter/digit, so the "2" in a
+    # customs tag "T2 € 167.00" is never read as the price (Samuel 2026-12-25 #2).
+    r"|(?<![A-Za-z0-9.,])([0-9]{2,}(?:[.,][0-9]{1,2})?|[0-9]+[.,][0-9]{1,2})\s*"
     r"(€|£|\beur\b|\beuro\b|\beuros\b|\busd\b|\bgbp\b|\bhkd\b|\bchf\b|\bsgd\b|\baed\b)",
     re.IGNORECASE)
 _TXT_BASIS_RE = re.compile(
@@ -333,8 +336,6 @@ def extract_priced_text_blocks(text: str) -> list:
             name_parts.insert(0, p)
             j -= 1
         name = re.sub(r"\s{2,}", " ", " ".join(name_parts)).strip(" .,:;-|")
-        if len(name) < 3:
-            continue
         # Below the anchor: a bare stock count, an incoterm/location, then the
         # €-price pair (first = per bottle, second = per case).
         qty = inco = loc = None
@@ -358,7 +359,39 @@ def extract_priced_text_blocks(text: str) -> list:
                 if im:
                     inco, loc = im.group(1).upper(), im.group(2) or None
             k += 1
-        if not euros:
+        # Inverted layout (Samuel 2026-12-25 — Glenmorangie): the name, stock and
+        # €-price pair sit ABOVE the anchor, not below. Recover ONLY when the normal
+        # read came up empty, walking up through blanks → the €btl/€case pair →
+        # optional stock int → the name, stopping before the previous block.
+        if len(name) < 3 or not euros:
+            up_euros, up_qty, up_name = [], None, []
+            g = i - 1
+            while g >= 0 and i - g <= 7:
+                p = lines[g]
+                if _BLOCK_ANCHOR.match(p):
+                    break
+                if not p:
+                    if up_name:
+                        break
+                    g -= 1
+                    continue
+                ea = _EUR_AMT.findall(p)
+                if ea and not up_name:
+                    for a, b in ea:
+                        up_euros.insert(0, float(f"{a}.{b}"))
+                elif _BARE_INT.match(p) and up_qty is None and not up_name and up_euros:
+                    up_qty = int(_BARE_INT.match(p).group(1))
+                elif re.search(r"[A-Za-z]", p) and up_euros:
+                    up_name.insert(0, p)
+                else:
+                    break
+                g -= 1
+            if up_euros and up_name:
+                euros = up_euros
+                name = re.sub(r"\s{2,}", " ", " ".join(up_name)).strip(" .,:;-|")
+                if up_qty is not None:
+                    qty = up_qty
+        if len(name) < 3 or not euros:
             continue
         unit = euros[0]
         case = euros[1] if len(euros) > 1 else None
@@ -395,8 +428,8 @@ def extract_labeled_offer_blocks(text: str) -> list:
         if not pm:
             continue
         price_str = pm.group(1)
-        amtm = re.search(r"(€|£|\$|\beur\b|\busd\b|\bgbp\b)\s*([\d.,]+)"
-                         r"|([\d.,]+)\s*(€|£|\$|\beur\b|\busd\b|\bgbp\b)",
+        amtm = re.search(r"(€|£|\$|\beur\b|\beuro\b|\beuros\b|\busd\b|\bgbp\b)\s*([\d.,]+)"
+                         r"|([\d.,]+)\s*(€|£|\$|\beur\b|\beuro\b|\beuros\b|\busd\b|\bgbp\b)",
                          price_str, re.IGNORECASE)
         if not amtm:
             continue
@@ -417,17 +450,17 @@ def extract_labeled_offer_blocks(text: str) -> list:
         # Name: nearest preceding non-label, non-boilerplate line with letters.
         name = None
         j = i - 1
-        while j >= 0 and i - j <= 5:
+        while j >= 0 and i - j <= 6:
             p = lines[j]
             if not p:
                 break
-            if _FIELD_LABEL_RE.match(p):
+            if _FIELD_LABEL_RE.match(p) or _ATTR_LINE_RE.match(p):
                 j -= 1
                 continue
             if re.search(r"[A-Za-z]", p) and not _BOILER_RE.search(p) and len(p) >= 3:
-                name = p
+                name = _clean_offer_name(p)
             break
-        if not name:
+        if not name or len(name) < 3:
             continue
         name = re.sub(r"\s{2,}", " ", name).strip(" .,:;-|")
         # Siblings within the block window (the next few lines): packing, qty, terms.
@@ -481,15 +514,204 @@ def extract_labeled_offer_blocks(text: str) -> list:
     return offers
 
 
+# ── Non-offer / promotional lines, name-spec boundary, supplier header ─────────
+# Lines that carry a currency amount but are a PROMOTION or a term, never a product
+# offer: a strikethrough "was" old price, a "Price down X%", an "Available:" stock
+# line, a "Minimum order …" MOQ line, mailing-list footer (Samuel 2026-12-25 #1).
+_TXT_PROMO_SKIP_RE = re.compile(
+    r"^\s*(?:was\b|price\s+drop|price\s+down|new\s+in\b|below\s+market|available\s*:|"
+    r"minimum\s+order|proforma|reply\s+with|search\s+more|set\s+it\s+up|free\s+connector|"
+    r"check\s+akay|use\s+claude|trade\s+buyers|unsubscribe|you\s+are\s+receiving|"
+    r"\d+%\s+below|prices?\s+excl)",
+    re.IGNORECASE)
+# Where the pack/size/abv/customs spec starts on a product line — the NAME ends here
+# ("Johnnie Walker Black 12 x 1 Ltr x 40% T2" → name "Johnnie Walker Black").
+_SPEC_START_RE = re.compile(
+    r"\b\d{1,3}\s*[x×/]\s*\d|\b\d{1,4}\s*(?:cl|ml|ltr)\b|\b\d{1,2}\s*%|\bT[12]\b|"
+    r"\bPBT\b|\bNRF\b|\bGBX?\b|\bREF\b",
+    re.IGNORECASE)
+# Supplier from the email header / signature of an offer PDF (Samuel 2026-12-25 #3).
+_FROM_RE = re.compile(r"^\s*(?:de|from|von)\s*:\s*(.+)$", re.IGNORECASE)
+_EMAIL_RE = re.compile(r"[\w.+-]+@([\w-]+)\.[\w.-]+")
+_SIG_COMPANY_RE = re.compile(
+    r"\b([A-Z][A-Za-z&.'-]+(?:\s+[A-Za-z&.'()-]+){0,4}\s+"
+    r"(?:Ltd|Limited|Trading|Global|Group|Distribution|International|Imports?|Exports?|"
+    r"Wholesale|Spirits|Wines?|Drinks|Beverages|B\.?V\.?|GmbH|LLC|Inc\.?|S\.?A\.?|S\.?L\.?|SARL))\b")
+_COMPANY_HINT_RE = re.compile(
+    r"\b(Ltd|Limited|Trading|Global|Group|Distribution|International|Imports?|Exports?|"
+    r"Wholesale|Spirits|Wines?|Drinks|Beverages|Co)\b", re.IGNORECASE)
+_GENERIC_MAIL = {"gmail", "outlook", "hotmail", "yahoo", "icloud", "me", "live",
+                 "aol", "proton", "protonmail", "gmx", "mail"}
+
+
+def _norm_cur(tok):
+    t = (tok or "").lower().replace(" ", "")
+    return _TXT_CUR.get(t) or {"us$": "USD", "€": "EUR", "$": "USD", "£": "GBP"}.get(t)
+
+
+def _parse_pack_spec(s):
+    """(pack, unit_volume_ml, abv) from '12/75cl/40' or '120x5cl 40%'; Nones if absent."""
+    m = re.search(r"(\d{1,3})\s*/\s*(\d{2,4})\s*(cl|ml|l)?\s*/\s*(\d{1,2})", s, re.IGNORECASE)
+    if m:
+        v = float(m.group(2)); u = (m.group(3) or "cl").lower()
+        ml = v * 1000 if u == "l" else v if u == "ml" else v * 10
+        return int(m.group(1)), ml, float(m.group(4))
+    m = re.search(r"(\d{1,3})\s*[x×]\s*(\d{1,4})\s*(cl|ml|l)\b\s*(\d{1,2})?\s*%?", s, re.IGNORECASE)
+    if m:
+        v = float(m.group(2)); u = m.group(3).lower()
+        ml = v * 1000 if u == "l" else v if u == "ml" else v * 10
+        return int(m.group(1)), ml, (float(m.group(4)) if m.group(4) else None)
+    return None, None, None
+
+
+def _clean_offer_name(name):
+    name = re.sub(r"^\s*[\-\*\u2022\u25cf\u25aa\u2023\u00b7►▶]+\s*", "", name or "")
+    name = re.sub(r"^\s*[\-\*\d).\s]+", "", name)
+    sm = _SPEC_START_RE.search(name)
+    if sm:
+        name = name[:sm.start()]
+    return re.sub(r"\s{2,}", " ", name).strip(" .,:;-|–—")
+
+
+def _supplier_from_text(text):
+    """The offer document's supplier, from its signature company line or the email
+    'From:' sender. None when neither is present. Review-flagged by the caller."""
+    if not text:
+        return None
+    for ln in text.splitlines():                 # per line, so a company never spans a newline
+        m = _SIG_COMPANY_RE.search(ln)
+        if m:
+            return re.sub(r"\s{2,}", " ", m.group(1)).strip()
+    for ln in text.splitlines()[:10]:
+        fm = _FROM_RE.match(ln)
+        if not fm:
+            continue
+        rest = fm.group(1).strip()
+        em = _EMAIL_RE.search(rest)
+        disp = (rest[:em.start()] if em else rest).strip(' "<>\t')
+        if disp and (_COMPANY_HINT_RE.search(disp) or (disp.isupper() and len(disp) >= 3)):
+            return disp
+        if em and em.group(1).lower() not in _GENERIC_MAIL:
+            return em.group(1).replace("-", " ").title()
+        # a personal name on a generic mailbox is not a reliable supplier — leave it
+        # unidentified (the row stays flagged) rather than invent one.
+    return None
+
+
+# An Akay/newsletter-style offer block: a product line carrying the pack/size/abv,
+# then a standalone "T1, EXW <loc>" line, then "Available: N cases", then the REAL
+# per-bottle and per-case prices "USD 4.55/btl" / "USD 54.60/case", then a "was …"
+# old price to ignore (Samuel 2026-12-25 #1 — the line scanner read only the "was"
+# lines and the MOQ line).
+_AKAY_T_ANCHOR = re.compile(r"^\s*(T[12])\s*,\s*([A-Z]{2,4})?\s*(.*)$")
+_PER_PRICE_RE = re.compile(
+    r"(€|£|US\$|\$|\bUSD\b|\bEUR\b|\bGBP\b)\s*([0-9]+(?:[.,][0-9]{1,2})?)\s*/\s*(btl|bottle|case|cs)\b",
+    re.IGNORECASE)
+_AVAIL_RE = re.compile(r"available\s*:?\s*([\d,]+)\s*cases?", re.IGNORECASE)
+_AKAY_TAG_RE = re.compile(r"^\s*(?:price\s+drop|new\s+in|below\s+market|price\s+down|"
+                          r"\d+%\s+below|new\s+in\s+this\s+week|\d{1,3})\s*$", re.IGNORECASE)
+# Attribute lines between a product name and its price in dash-block offer emails
+# (stock/load, origin, BBD, incoterm, packing, "Price-" label) — skipped when
+# searching upward for the real product name (Samuel 2026-12-25 — Beer Stock).
+_ATTR_LINE_RE = re.compile(
+    r"^\s*(?:\d[\d,]*\s*cases?\b|\d[\d,]*\s*cases?\s*/?\s*(?:per\s*)?load|"
+    r".*\borigin\b|bbd\b|best\s*before|ex-?\s*loen|ready\s*stock|on\s*floor|"
+    r"lead\s*time|leadtime|packing\b|validity\b|incoterm|delivery\b|available\b|"
+    r"price\s*[-:])", re.IGNORECASE)
+
+
+def extract_akay_offer_blocks(text: str) -> list:
+    """Multi-line offer blocks anchored on a standalone 'T1,/T2, <incoterm> <loc>'
+    line, taking the REAL per-bottle/per-case prices below and the product name
+    above, ignoring the 'was' old price and the MOQ footer. Review-gated; [] when
+    no such block is present."""
+    lines = [ln.rstrip() for ln in (text or "").splitlines()]
+    offers = []
+    for i, ln in enumerate(lines):
+        am = _AKAY_T_ANCHOR.match(ln.strip())
+        if not am:
+            continue
+        customs = am.group(1).upper()
+        inco = (am.group(2) or None)
+        loc = (am.group(3) or "").strip(" .,") or None
+        # Name: the 1-2 lines above, skipping tag/index/blank lines.
+        name_parts, j = [], i - 1
+        while j >= 0 and i - j <= 3 and len(name_parts) < 2:
+            p = lines[j].strip()
+            if not p or _AKAY_TAG_RE.match(p) or _EUR_AMT.search(p):
+                break
+            name_parts.insert(0, p)
+            j -= 1
+        raw_name = " ".join(name_parts)
+        name = _clean_offer_name(raw_name)
+        if len(name) < 3 or not re.search(r"[A-Za-z]{2,}", name):
+            continue
+        pack, size_ml, abv = _parse_pack_spec(raw_name)
+        # Below the anchor: Available stock, then the per-bottle/per-case prices.
+        unit = case = cur = qty_cases = None
+        k = i + 1
+        while k < len(lines) and k <= i + 9:
+            p = lines[k].strip()
+            if _AKAY_T_ANCHOR.match(p) or re.match(r"^\d{1,3}$", p):
+                break                              # next block / next index
+            av = _AVAIL_RE.search(p)
+            if av and qty_cases is None:
+                try:
+                    qty_cases = int(av.group(1).replace(",", ""))
+                except ValueError:
+                    pass
+            if re.match(r"^\s*was\b", p, re.IGNORECASE):
+                k += 1
+                continue                           # strikethrough old price — ignore
+            for pm in _PER_PRICE_RE.finditer(p):
+                amt = float(pm.group(2).replace(",", "."))
+                per = pm.group(3).lower()
+                cur = cur or _norm_cur(pm.group(1))
+                if per in ("btl", "bottle") and unit is None:
+                    unit = amt
+                elif per in ("case", "cs") and case is None:
+                    case = amt
+            k += 1
+        if unit is None and case is None:
+            continue
+        o = {"product_name": name, "custom_status": customs,
+             "needs_manual_review": True, "_structured_row": True,
+             "source_type": "pdf_text",
+             "error_flags": ["extracted deterministically from a multi-line offer "
+                             "block (name + T1/T2 + per-bottle/per-case price) — "
+                             "verify before trading"]}
+        if cur:
+            o["currency"] = cur
+        if unit is not None:
+            o["price_per_unit"] = unit
+        if case is not None:
+            o["price_per_case"] = case      # Akay labels /btl and /case explicitly
+        if pack:
+            o["units_per_case"] = float(pack)
+        if size_ml:
+            o["unit_volume_ml"] = size_ml
+        if abv is not None:
+            o["alcohol_percent"] = abv
+        if inco:
+            o["incoterm"] = inco
+        if loc:
+            o["location"] = loc
+        if qty_cases is not None:
+            o["quantity_case"] = qty_cases
+        offers.append(o)
+    return offers
+
+
 def extract_priced_text_offers(text: str) -> list:
     """Deterministically extract natural-language priced offer lines from a PDF's
     text layer (e.g. "ZEPHYR Gin 70cl 40% - 150 bottles - EUR 12.50 per bottle
     FCA Valencia"). No "@" anchor and no EAN required; no LLM. Every row is
     review-gated. Returns [] when the text carries no such line."""
     offers = []
-    for raw in (text or "").splitlines():
+    _all_lines = (text or "").splitlines()
+    for _idx, raw in enumerate(_all_lines):
         line = raw.strip()
-        if len(line) < 8 or _TXT_SKIP_RE.search(line):
+        if len(line) < 8 or _TXT_SKIP_RE.search(line) or _TXT_PROMO_SKIP_RE.match(line):
             continue
         pm = _TXT_PRICE_RE.search(line)
         if not pm:
@@ -532,14 +754,48 @@ def extract_priced_text_offers(text: str) -> list:
         name = line[:pm.start()]
         name = re.sub(r"^\s*(?:extra\s+offer|offer|additional|also|plus|note|new)\s*[:\-–]\s*",
                       "", name, flags=re.IGNORECASE)
-        name = re.sub(r"^\s*[\-\*\u2022\d).\s]+", "", name)
+        name = re.sub(r"^\s*[\-\*\u2022\u25cf\u25aa\u2023\u00b7►▶]+\s*", "", name)
+        name = re.sub(r"^\s*[\-\*\d).\s]+", "", name)
+        _spec = _SPEC_START_RE.search(name)          # cut the pack/size/abv/customs tail
+        if _spec:
+            name = name[:_spec.start()]
         name = _TXT_SIZE_RE.sub(" ", name)
         name = _TXT_ABV_RE.sub(" ", name)
         name = _TXT_QTY_RE.sub(" ", name)
         name = re.sub(r"[\-–—|]+", " ", name)
         name = re.sub(r"\s{2,}", " ", name).strip(" .,:;-|")
+        # "3 Loads available Rosso €31.50" is a VARIANT line under a base product
+        # line; borrow the base so the product reads "Martini Rosso", not "Loads
+        # available Rosso" (Samuel 2026-12-25 — Week 51 Martini).
+        _fill = re.match(r"^\s*(?:\d+\s+)?(?:loads?\s+available|available|stock|in\s+stock)\s+(.+)$",
+                         line[:pm.start()], re.IGNORECASE)
+        if _fill:
+            _variant = _clean_offer_name(_fill.group(1))
+            _base = None
+            for _b in range(_idx - 1, max(-1, _idx - 5), -1):
+                _p = _all_lines[_b].strip()
+                if (_p and re.search(r"[A-Za-z]{2,}", _p) and _SPEC_START_RE.search(_p)
+                        and not _TXT_PRICE_RE.search(_p)):
+                    _base = _clean_offer_name(_p)
+                    break
+            name = f"{_base} {_variant}".strip() if _base else _variant
         if len(name) < 3 or not re.search(r"[A-Za-z]", name):
-            continue
+            # The product name may be on the PREVIOUS (wrapped) line, with the price
+            # on this one ("●Chinese Corona Extra Cerveza\n…=8800cs@€13.15 …").
+            _borrowed = None
+            for _b in range(_idx - 1, max(-1, _idx - 3), -1):
+                _p = _all_lines[_b].strip()
+                if not _p:
+                    continue
+                if (_TXT_PRICE_RE.search(_p) or _TXT_SKIP_RE.search(_p)
+                        or _TXT_PROMO_SKIP_RE.match(_p)):
+                    break
+                if re.search(r"[A-Za-z]{2,}", _p):
+                    _borrowed = _clean_offer_name(_p)
+                break
+            if not (_borrowed and len(_borrowed) >= 3):
+                continue
+            name = _borrowed
         # The "name" is only a column LABEL, not a product — a labelled field line
         # like "Price: $675/case" leaves name="Price" (Samuel 2026-12-24 RC-2:
         # Offers Hibiki, 3 rows all named "Price"). Those blocks are read by
@@ -577,11 +833,21 @@ def extract_priced_text_offers(text: str) -> list:
     # (name / Packing: / Price: / … — Hibiki). Deduped by name + prices.
     _seen = {(_txt_name_key(o), o.get("price_per_unit"), o.get("price_per_case"))
              for o in offers}
-    for b in extract_priced_text_blocks(text) + extract_labeled_offer_blocks(text):
+    for b in (extract_priced_text_blocks(text) + extract_labeled_offer_blocks(text)
+              + extract_akay_offer_blocks(text)):
         key = (_txt_name_key(b), b.get("price_per_unit"), b.get("price_per_case"))
         if key not in _seen:
             _seen.add(key)
             offers.append(b)
+    # Attach the document's supplier (email signature / 'From:' sender) to any row
+    # that has none, so a supplier visible in the header is not lost (Samuel #3).
+    supplier = _supplier_from_text(text)
+    if supplier:
+        for o in offers:
+            if not str(o.get("supplier_name") or "").strip():
+                o["supplier_name"] = supplier
+                o.setdefault("error_flags", []).append(
+                    "supplier taken from the email header/signature — verify")
     return offers
 
 
