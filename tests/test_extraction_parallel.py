@@ -106,12 +106,14 @@ def test_credit_error_propagates_not_swallowed():
         asyncio.run(oc.extract_offer(text))
 
 
-def test_credit_error_propagates_from_extract_from_file(tmp_path):
+def test_credit_error_propagates_from_extract_from_file(tmp_path, monkeypatch):
     """XLSX path: a credits-exhausted error must propagate out of
     extract_from_file (so the job parks), not be swallowed by its own
-    except Exception into a 0-product 'done'."""
+    except Exception into a 0-product 'done'. The AI fallback must be AUTHORISED
+    for this to exercise the paid path (recon155 safe-default gate)."""
     import openpyxl
     from core.openai_health import OpenAICreditsExhausted
+    monkeypatch.setenv("AI_FALLBACK_AUTHORISED", "1")
     p = tmp_path / "o.xlsx"
     wb = openpyxl.Workbook(); ws = wb.active
     ws.append(["Brand", "Product", "Price"])

@@ -718,6 +718,48 @@ def _volume_from_name(name: Any) -> Optional[float]:
 # the nine T2 rows stored custom_status = None).
 _CUSTOMS_TOKEN_RE = re.compile(r"\bT([12])\b")
 
+# A fused "availability / lead-time / customs" cell — the PREMIUM BRANDS
+# "Available" column (two-row header Available / T2-T1) packs THREE commercial
+# facts into one cell: availability ("stock"), lead time ("1 week", "2 weeks"),
+# and customs tier ("T2"/"T1") — e.g. "stock/T2", "1 week/T2". Samuel review-2
+# §4 (2026-12-25): stored verbatim in custom_status, the lead time is invisible
+# in its own field AND the peer-group key (which includes custom_status) splits
+# so an in-stock T2 line and a 1-week T2 line of the SAME product no longer
+# compare as the same customs class. These regexes split the cell at source.
+_LEAD_DUR_RE = re.compile(r"\b(\d{1,2})\s*(weeks?|wks?|days?|months?|mo)\b", re.IGNORECASE)
+_IN_STOCK_RE = re.compile(r"\b(?:in\s*)?stock\b|\bready\b|\bex[\s-]*stock\b", re.IGNORECASE)
+
+
+def _split_avail_customs(raw: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Split a fused availability/lead-time/customs cell into (lead_time,
+    custom_status).
+
+    * lead_time is "In stock" for immediate stock, "N weeks" / "N days" /
+      "N months" for a stated delay, or None when the cell carries NO
+      availability/lead-time signal (a plain "T2" / "duty paid" cell).
+    * custom_status is the bare tier ("T1"/"T2"/…) when a tier is present, else
+      None.
+
+    When lead_time is None the caller must leave the existing custom_status
+    untouched — the cell was a normal customs value, not a fused one. This keeps
+    every ordinary "T2" / "clean" / "duty paid" custom_status unchanged; only the
+    fused PREMIUM BRANDS dialect is rewritten."""
+    s = str(raw or "").strip()
+    if not s:
+        return None, None
+    tier_m = _CUSTOMS_TOKEN_RE.search(s)
+    tier = ("T" + tier_m.group(1)) if tier_m else None
+    rest = _CUSTOMS_TOKEN_RE.sub(" ", s)          # drop the tier; keep the rest
+    dm = _LEAD_DUR_RE.search(rest)
+    if dm:
+        n, u = dm.group(1), dm.group(2).lower()
+        unit = ("week" if u.startswith("w") else "day" if u.startswith("d") else "month")
+        lead = f"{n} {unit}" + ("s" if n != "1" else "")
+        return lead, tier
+    if _IN_STOCK_RE.search(rest):
+        return "In stock", tier
+    return None, tier
+
 
 def _to_float(raw: Any) -> Optional[float]:
     if raw is None or raw == "":
@@ -1956,6 +1998,26 @@ def extract_structured_products(file_path: str,
                         prod["product_name_raw"] = _nm
                     prod["product_name"] = re.sub(
                         r"\s{2,}", " ", _CUSTOMS_TOKEN_RE.sub("", _nm)).strip(" -,")
+
+            # ── Split a fused availability / lead-time / customs cell ────────
+            # PREMIUM BRANDS "Available" column ("stock/T2", "1 week/T2") lands
+            # whole in custom_status. Lift the availability/lead-time into
+            # lead_time ("In stock" / "N weeks") and reduce custom_status to the
+            # bare tier so the lead time is visible AND the peer-group key is not
+            # split by it (Samuel review-2 §4, 2026-12-25). Only rewrites a cell
+            # that actually carries an availability/lead-time signal; a plain
+            # "T2" / "duty paid" custom_status is left untouched.
+            _cs_raw = str(prod.get("custom_status") or "").strip()
+            if _cs_raw:
+                _lead, _tier = _split_avail_customs(_cs_raw)
+                if _lead is not None:
+                    if str(prod.get("lead_time") or "").strip().lower() in (
+                            "", "none", "not found"):
+                        prod["lead_time"] = _lead
+                    if _tier:
+                        prod["custom_status"] = _tier
+                    else:
+                        prod.pop("custom_status", None)
 
             # ── Volume from the product name (no dedicated Size column) ─────
             # The EU wholesale template puts the size in the Line ("… 100ml").

@@ -90,6 +90,17 @@ def _current_job_cost_usd() -> float:
         c += b["prompt_tokens"] / 1_000_000 * pin + b["completion_tokens"] / 1_000_000 * pout
     return c
 
+def _call_cost_usd(model: Any, usage: Any) -> float:
+    """USD cost of a SINGLE finished call, from its response usage + model price.
+    Fed into the process-wide accumulator so simultaneous documents share the
+    AI budget (Samuel review-2 §5)."""
+    if usage is None:
+        return 0.0
+    pin, pout = _PRICE_PER_M.get(str(model), _PRICE_PER_M["gpt-4o"])
+    pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+    ct = int(getattr(usage, "completion_tokens", 0) or 0)
+    return pt / 1_000_000 * pin + ct / 1_000_000 * pout
+
 
 # Install the metering wrapper once, so all ~9 call sites are covered with no edits.
 # It also enforces the in-flight AI spend cap (Samuel workstream F): once a document's
@@ -98,19 +109,38 @@ def _current_job_cost_usd() -> float:
 _orig_chat_create = client.chat.completions.create
 async def _metered_chat_create(*args, **kwargs):
     try:
-        from core.cost_guard import cap_usd, AICostCapExceeded
+        from core.cost_guard import (cap_usd, global_cap_usd, global_spent_usd,
+                                     AICostCapExceeded)
         _cap = cap_usd()
+        _gcap = global_cap_usd()
     except Exception:
         _cap = 0.0
+        _gcap = 0.0
+    # Per-document hard cap (existing).
     if _cap > 0:
         _spent = _current_job_cost_usd()
         if _spent >= _cap:
             logger.warning(f"[cost_guard] AI spend cap ${_cap:.2f} reached "
                            f"(${_spent:.2f} this document) — refusing further AI calls")
             raise AICostCapExceeded(_spent, _cap)
+    # Process-wide hard backstop — bounds the TOTAL across all documents being
+    # processed simultaneously, so concurrent jobs cannot collectively overspend
+    # even though each stays under its own per-document cap (Samuel review-2 §5).
+    if _gcap > 0:
+        _gs = global_spent_usd()
+        if _gs >= _gcap:
+            logger.warning(f"[cost_guard] process-wide AI budget ${_gcap:.2f} reached "
+                           f"(${_gs:.2f} across all documents) — refusing further AI calls")
+            raise AICostCapExceeded(_gs, _gcap)
     resp = await _orig_chat_create(*args, **kwargs)
     try:
         _usage_record(kwargs.get("model"), getattr(resp, "usage", None))
+    except Exception:
+        pass
+    # Add this call's cost to the shared process-wide total.
+    try:
+        from core.cost_guard import note_spend
+        note_spend(_call_cost_usd(kwargs.get("model"), getattr(resp, "usage", None)))
     except Exception:
         pass
     return resp
@@ -2904,17 +2934,26 @@ async def extract_from_file(file_path: str, content_type: str) -> Dict[str, Any]
                 # it; it is now read deterministically for $0).
                 from core import cost_guard as _cost_guard
                 _n_ai_batches = max(0, (total_rows - _product_batch_start + batch_size - 1) // batch_size)
-                _cg_ok, _cg_est, _cg_cap, _cg_why = _cost_guard.preflight(_n_ai_batches)
-                logger.info(f"[extract_from_file] AI cost pre-flight: {_n_ai_batches} "
+                # Safe-by-default gate: refuse the paid AI fallback unless an
+                # operator has authorised it, and keep the per-document estimate
+                # within BOTH the per-document cap and the remaining process-wide
+                # budget before any call is made. This is the exact path that
+                # spent $8.53 on PRICELISTOFFERS in the acceptance test; it now
+                # reads deterministically for $0, and if it ever fell back to AI
+                # it would be blocked here without authorisation (Samuel §5).
+                _cg_ok, _cg_est, _cg_why = _cost_guard.authorise_fallback(_n_ai_batches)
+                _cg_cap = _cost_guard.cap_usd()
+                logger.info(f"[extract_from_file] AI cost gate: {_n_ai_batches} "
                             f"batch(es), estimate ${_cg_est:.2f} — {_cg_why}")
                 if not _cg_ok:
                     logger.warning(f"[extract_from_file] AI fallback SKIPPED — {_cg_why}")
                     return {
                         'products': [{
-                            'product_name': '⚠ AI cost cap — document not auto-processed',
+                            'product_name': '⚠ AI fallback not run — document not auto-processed',
                             'needs_manual_review': True,
                             'error_flags': [f"AI fallback skipped: {_cg_why}. Review the "
-                                            f"document manually or raise AI_SPEND_CAP_USD; "
+                                            f"document manually, or authorise AI "
+                                            f"(AI_FALLBACK_AUTHORISED=1) and/or raise the cap; "
                                             f"no AI spend was incurred."],
                             '_structured_row': True,
                             'source_type': 'cost_cap',

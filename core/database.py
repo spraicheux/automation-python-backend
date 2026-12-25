@@ -27,13 +27,13 @@ def get_engine():
                 "DATABASE_URL environment variable is not set. "
                 "Add it to your .env file."
             )
-        _engine = create_engine(
-            DATABASE_URL,
-            pool_pre_ping=True,       # reconnect on stale connections
-            pool_size=5,
-            max_overflow=10,
-            echo=False,
-        )
+        # SQLite (used by the committed demo scripts / unit tests) does not
+        # accept the pooled-connection arguments; apply them only to the real
+        # server engines (Azure PostgreSQL in production).
+        _kwargs = {"pool_pre_ping": True, "echo": False}
+        if not str(DATABASE_URL).startswith("sqlite"):
+            _kwargs.update(pool_size=5, max_overflow=10)
+        _engine = create_engine(DATABASE_URL, **_kwargs)
         logger.info("✓ SQLAlchemy engine created for Azure PostgreSQL")
     return _engine
 
