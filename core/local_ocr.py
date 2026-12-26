@@ -287,6 +287,47 @@ _BLOCK_ANCHOR = re.compile(
 _EUR_AMT = re.compile(r"€\s*(\d{1,4})[.,](\d{2})\b")
 _BARE_INT = re.compile(r"^\s*(\d{1,6})\s*$")
 _LEADTIME = re.compile(r"^\s*lead\s*time\b", re.IGNORECASE)
+# The VALUE of a "Leadtime: …" line ("On Stock", "5-10 Days", "1 week") — kept as
+# written so the stock-availability distinction is preserved (Samuel 2026-12-25 #4).
+_LEADTIME_VAL = re.compile(r"lead\s*time\s*[:\-]?\s*(.+)$", re.IGNORECASE)
+# "Exworks"/"Ex works"/"Ex-works" written out (not the EXW code) + optional place.
+_EXWORKS_RE = re.compile(r"\bex[\s-]*works?\b\s*([A-ZÀ-Ý][A-Za-zÀ-ÿ]+)?", re.IGNORECASE)
+# A standalone customs tier token T1/T2 (not glued to other letters/digits).
+_TXT_CUSTOMS_RE = re.compile(r"(?<![A-Za-z0-9])T([12])(?![A-Za-z0-9])")
+# A trailing attribute line under a Week-51-style one-line offer:
+#   "1200 cases available ex Loendersloot"  /  "3 Loads available ex Loendersloot"
+# -> quantity (cases/loads/bottles) and, when present, the ex-works location.
+_TRAILING_AVAIL_RE = re.compile(
+    r"^\s*([\d][\d,]*)\s*(cases?|loads?|bottles?|btls?)\s+available\b"
+    r"(?:.*?\bex[\s-]*(?:works?)?\s+([A-ZÀ-Ý][A-Za-zÀ-ÿ]+))?\s*$", re.IGNORECASE)
+# A standalone trailing delivery line: "Ex Loendersloot" / "Exworks Loendersloot".
+_TRAILING_EX_RE = re.compile(
+    r"^\s*ex[\s-]*(?:works?)?\s+([A-ZÀ-Ý][A-Za-zÀ-ÿ]{2,})\s*$", re.IGNORECASE)
+
+
+def _lead_time_value(s: str):
+    """The value written on a 'Leadtime: …' line, or None."""
+    m = _LEADTIME_VAL.search(s or "")
+    if not m:
+        return None
+    v = re.sub(r"\s{2,}", " ", m.group(1)).strip(" .:-")
+    return v or None
+
+
+def _delivery_from(s: str):
+    """(incoterm, location) from a delivery line — a standard incoterm code
+    ("DAP Loendersloot") or the written-out "Exworks Loendersloot". (None, None)
+    when nothing is recognised. Deliberately does NOT treat a bare "ex <word>" as
+    a delivery term, to avoid misreading prose; the trailing-line handlers do
+    that only where the line is known to be an attribute line."""
+    s = s or ""
+    im = _TXT_INCO_RE.search(s)
+    if im:
+        return im.group(1).upper(), (im.group(2) or None)
+    xm = _EXWORKS_RE.search(s)
+    if xm:
+        return "EXW", (xm.group(1) or None)
+    return None, None
 # A price-column HEADER row ("€/BTL  €/CASE", "EUR / case") — never part of a name.
 _PRICE_HEADER_RE = re.compile(
     r"(?:€|\beur\b|\beuro\b)\s*/\s*(?:btl|bottle|case|cs)|/\s*(?:btl|case)\b", re.IGNORECASE)
@@ -338,7 +379,7 @@ def extract_priced_text_blocks(text: str) -> list:
         name = re.sub(r"\s{2,}", " ", " ".join(name_parts)).strip(" .,:;-|")
         # Below the anchor: a bare stock count, an incoterm/location, then the
         # €-price pair (first = per bottle, second = per case).
-        qty = inco = loc = None
+        qty = inco = loc = lead = None
         euros = []
         k = i + 1
         while k < len(lines) and k <= i + 8 and len(euros) < 2:
@@ -354,10 +395,15 @@ def extract_priced_text_blocks(text: str) -> list:
                     euros.append(float(f"{a}.{b}"))
             elif _BARE_INT.match(p) and qty is None and not euros:
                 qty = int(_BARE_INT.match(p).group(1))
-            elif not inco:
-                im = _TXT_INCO_RE.search(p)
-                if im:
-                    inco, loc = im.group(1).upper(), im.group(2) or None
+            else:
+                if lead is None:
+                    _lv = _lead_time_value(p)
+                    if _lv:
+                        lead = _lv
+                if not inco:
+                    _inc, _loc = _delivery_from(p)
+                    if _inc:
+                        inco, loc = _inc, _loc
             k += 1
         # Inverted layout (Samuel 2026-12-25 — Glenmorangie): the name, stock and
         # €-price pair sit ABOVE the anchor, not below. Recover ONLY when the normal
@@ -412,6 +458,8 @@ def extract_priced_text_blocks(text: str) -> list:
             o["incoterm"] = inco
         if loc:
             o["location"] = loc
+        if lead:
+            o["lead_time"] = lead
         offers.append(o)
     return offers
 
@@ -749,6 +797,12 @@ def extract_priced_text_offers(text: str) -> list:
         im = _TXT_INCO_RE.search(line)
         if im:
             inco = im.group(1).upper(); loc = im.group(2) or None
+        # Customs tier (T1/T2) stated in the spec region before the price — kept so
+        # the duty status is not lost (Samuel 2026-12-25 #4; Week 51 "… T2 € 167.00").
+        custom = None
+        _cm = _TXT_CUSTOMS_RE.search(line[:pm.start()])
+        if _cm:
+            custom = "T" + _cm.group(1)
         # Product name = the text BEFORE the price, with a leading label, the
         # size/ABV/quantity tokens and separators stripped out.
         name = line[:pm.start()]
@@ -827,6 +881,37 @@ def extract_priced_text_offers(text: str) -> list:
             o["incoterm"] = inco
         if loc:
             o["location"] = loc
+        if custom:
+            o["custom_status"] = custom
+        # A trailing attribute line immediately below carries this offer's
+        # availability / delivery (Week 51: "1200 cases available ex Loendersloot",
+        # or a standalone "Ex Loendersloot"). Consume it ONLY when it has no price
+        # of its own, so a following offer's line is never stolen.
+        _nxt = None
+        for _b in range(_idx + 1, min(len(_all_lines), _idx + 2)):
+            _c = _all_lines[_b].strip()
+            if _c:
+                _nxt = _c
+                break
+        if _nxt and not _TXT_PRICE_RE.search(_nxt):
+            _tm = _TRAILING_AVAIL_RE.match(_nxt)
+            if _tm:
+                try:
+                    _q = int(_tm.group(1).replace(",", ""))
+                    if _tm.group(2).lower().startswith(("case", "load")):
+                        o.setdefault("quantity_case", _q)
+                    else:
+                        o.setdefault("quantity_bottles", _q)
+                except (ValueError, AttributeError):
+                    pass
+                if _tm.group(3) and not o.get("location"):
+                    o.setdefault("incoterm", "EXW")
+                    o["location"] = _tm.group(3)
+            else:
+                _em = _TRAILING_EX_RE.match(_nxt)
+                if _em and not o.get("location"):
+                    o.setdefault("incoterm", "EXW")
+                    o["location"] = _em.group(1)
         offers.append(o)
     # Merge the MULTI-LINE offer blocks the per-line scan above cannot see:
     # pack/size/abv-anchored blocks (WHISKY) and labelled-field blocks
