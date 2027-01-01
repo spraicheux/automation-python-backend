@@ -108,6 +108,20 @@ def _call_cost_usd(model: Any, usage: Any) -> float:
 # never run past the cap. The cap is OFF by default, so default behaviour is unchanged.
 _orig_chat_create = client.chat.completions.create
 async def _metered_chat_create(*args, **kwargs):
+    # Universal safe-default gate (Samuel review-3 §4): NO paid AI call reaches the
+    # external API unless an operator has explicitly authorised the fallback
+    # (AI_FALLBACK_AUTHORISED=1). This is the single choke point every extraction
+    # route funnels through (client.chat.completions.create is monkeypatched to it
+    # below), so the guard applies to spreadsheets, PDFs, email and WhatsApp alike,
+    # not just the Excel path. Off by default → unauthorised spend is impossible.
+    try:
+        from core.cost_guard import fallback_authorised, AIFallbackNotAuthorised
+        if not fallback_authorised():
+            logger.warning("[cost_guard] AI call refused — paid fallback not authorised "
+                           "(set AI_FALLBACK_AUTHORISED=1 to allow); no request sent")
+            raise AIFallbackNotAuthorised()
+    except ImportError:
+        pass
     try:
         from core.cost_guard import (cap_usd, global_cap_usd, global_spent_usd,
                                      AICostCapExceeded)
@@ -3699,6 +3713,95 @@ async def extract_from_file(file_path: str, content_type: str) -> Dict[str, Any]
                 import re as _re_ocr
                 _pre_text = "\n".join(pt for _, pt in pages_text)
                 _text_offer_lines = len(_re_ocr.findall(r"\d{8,14}\s+[\d.]+", _pre_text))
+
+                # ── Deterministic PDF-text offers FIRST, on GOOD text (Samuel
+                # review-3 §1). The corrected readers must be the PRIMARY path, not
+                # a fallback reached only for image tables. Read the text with
+                # PyMuPDF (pypdf's layer mangles these email/offer layouts — WHISKY
+                # became 'Leadtime: On Stock' rows with quantities as prices) and
+                # run the deterministic reader; when it returns real offers, use
+                # them and skip BOTH local OCR and the LLM entirely ($0, no AI).
+                # Left to the paths below: a true image table (no text offers) and
+                # a barcoded list that also carries an image table.
+                try:
+                    from core.local_ocr import (pdf_text_layer as _pdf_text_layer,
+                                                extract_priced_text_offers as _epto,
+                                                is_real_text_offer as _is_real_offer)
+                    _good_text = _pdf_text_layer(file_path) or _pre_text
+                    _det_offers = [o for o in (_epto(_good_text) or []) if _is_real_offer(o)]
+                except Exception as _det_e:
+                    logger.warning(f"[extract_from_file] deterministic PDF-text reader failed: {_det_e}")
+                    _det_offers, _good_text = [], _pre_text
+                # Use the deterministic text offers as the AUTHORITATIVE result for
+                # an offer-style PDF (no EAN barcodes — those keep the routing
+                # below). The text names stay clean (not run through the
+                # brand-splitting clean step). When a table-sized image ALSO exists,
+                # OCR it and APPEND only genuinely-new, real offers (a 3+ letter
+                # word in the name, no token shared with a text offer) so a mixed
+                # image/text PDF keeps its image-only offers without OCR fragments
+                # overwriting the clean text rows; if nothing new is found, flag the
+                # image for review rather than dropping it silently.
+                if _det_offers and _text_offer_lines == 0:
+                    def _name_tokens(_o):
+                        return {t for t in _re_ocr.findall(r"[A-Za-z]{3,}",
+                                str(_o.get("product_name") or "").lower())}
+                    for _o in _det_offers:
+                        _o['needs_manual_review'] = True
+                        _o['_structured_row'] = True
+                        _o.setdefault('source_type', 'pdf_text')
+                    _result = list(_det_offers)
+                    _method = 'deterministic_pdf_text'
+                    _completeness_note = None
+                    if _embedded_image_count > 0:
+                        try:
+                            from core.local_ocr import extract_offers_from_pdf_images as _eofi
+                            _ocr_img = _eofi(file_path) or []
+                        except Exception:
+                            _ocr_img = []
+                        _have = set()
+                        for _o in _result:
+                            _have |= _name_tokens(_o)
+                        _added = 0
+                        for _p in _ocr_img:
+                            try:
+                                _pc = clean_product_data(_p)
+                            except Exception:
+                                _pc = _p
+                            _pc['needs_manual_review'] = True
+                            _pc['_structured_row'] = True
+                            if not _is_real_offer(_pc):
+                                continue
+                            if not _re_ocr.search(r"[A-Za-z]{3,}", str(_pc.get("product_name") or "")):
+                                continue                      # drop OCR fragments like "12yo"
+                            if _name_tokens(_pc) & _have:
+                                continue                      # already covered by a text offer
+                            _have |= _name_tokens(_pc)
+                            _result.append(_pc)
+                            _added += 1
+                        if _added:
+                            _method = 'local_ocr_image_table'
+                        else:
+                            _completeness_note = (
+                                f"{_embedded_image_count} embedded image(s) present; "
+                                f"{len(_result)} offer(s) read from the text layer — "
+                                f"verify no additional offers live only in the image")
+                            _result.append({
+                                'product_name': '⚠ Completeness check — image present alongside text offers',
+                                'needs_manual_review': True,
+                                'error_flags': [_completeness_note],
+                                '_structured_row': True,
+                                'source_type': 'completeness_warning',
+                            })
+                    logger.info(f"[extract_from_file] DETERMINISTIC PDF-text reader → "
+                                f"{len(_det_offers)} text offer(s); method={_method} — LLM skipped ($0)")
+                    return {
+                        'products': _result,
+                        'total_products': len(_result),
+                        'file_type': 'pdf',
+                        'source_text': _good_text,
+                        'source_row_estimate': len(_result),
+                        'extraction_method': _method,
+                    }
                 if _embedded_image_count > 0 and _text_offer_lines == 0:
                     try:
                         from core.local_ocr import (extract_offers_from_pdf_images,
@@ -3721,7 +3824,10 @@ async def extract_from_file(file_path: str, content_type: str) -> Dict[str, Any]
                     # warn on any priced line we could not parse, so nothing priced
                     # is silently dropped (Samuel round-12 §1).
                     try:
-                        _merged, _n_txt, _completeness = reconcile_mixed_pdf(_cleaned, _pre_text)
+                        # Feed the GOOD (PyMuPDF) text, not the pypdf layer, so a
+                        # mixed image/text PDF's readable offers parse cleanly
+                        # rather than as "Leadtime:" noise (Samuel review-3 §1).
+                        _merged, _n_txt, _completeness = reconcile_mixed_pdf(_cleaned, _good_text)
                     except Exception as _re2:
                         logger.warning(f"[extract_from_file] mixed-PDF reconcile failed: {_re2}")
                         _merged, _n_txt, _completeness = _cleaned, 0, None
@@ -3755,6 +3861,36 @@ async def extract_from_file(file_path: str, content_type: str) -> Dict[str, Any]
                             'source_row_estimate': len(_merged),
                             'extraction_method': 'local_ocr_image_table',
                         }
+
+                # ── Safe-by-default AI gate on the PDF route (Samuel review-3 §4),
+                # mirroring the spreadsheet gate: refuse the paid LLM fallback
+                # unless authorised, and keep the per-document estimate within the
+                # caps. Returns a review-gated placeholder with NO AI spend rather
+                # than letting the choke-point block raise mid-batch. Reached only
+                # when the deterministic reader above found nothing.
+                from core import cost_guard as _cost_guard_pdf
+                _cg_ok_pdf, _cg_est_pdf, _cg_why_pdf = _cost_guard_pdf.authorise_fallback(total_pdf_batches)
+                logger.info(f"[extract_from_file] PDF AI cost gate: {total_pdf_batches} "
+                            f"batch(es), estimate ${_cg_est_pdf:.2f} — {_cg_why_pdf}")
+                if not _cg_ok_pdf:
+                    logger.warning(f"[extract_from_file] PDF AI fallback SKIPPED — {_cg_why_pdf}")
+                    return {
+                        'products': [{
+                            'product_name': '⚠ AI fallback not run — document not auto-processed',
+                            'needs_manual_review': True,
+                            'error_flags': [f"AI fallback skipped: {_cg_why_pdf}. Review the "
+                                            f"document manually, or authorise AI "
+                                            f"(AI_FALLBACK_AUTHORISED=1) and/or raise the cap; "
+                                            f"no AI spend was incurred."],
+                            '_structured_row': True,
+                            'source_type': 'cost_cap',
+                        }],
+                        'total_products': 1,
+                        'file_type': 'pdf',
+                        'source_text': _pre_text,
+                        '_ai_cost_estimate_usd': _cg_est_pdf,
+                        '_ai_cost_cap_usd': _cost_guard_pdf.cap_usd(),
+                    }
 
                 # ── Parallelize the per-page OpenAI calls (bounded). Build every
                 # page's prompt first, fire the main calls concurrently, then run

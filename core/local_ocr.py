@@ -77,6 +77,50 @@ def tesseract_available() -> bool:
         return False
 
 
+def pdf_text_layer(pdf_path: str) -> str:
+    """The PDF's text layer via PyMuPDF, which preserves line structure far better
+    than pypdf for the email/offer layouts the deterministic reader anchors on
+    (Samuel review-3 §1: pypdf text mangled WHISKY into 'Leadtime: On Stock' rows
+    with quantities read as prices; PyMuPDF text reads the 20 offers cleanly).
+    Returns '' when PyMuPDF is unavailable or the file cannot be opened, so the
+    caller can fall back to whatever text it already has."""
+    try:
+        import fitz
+        doc = fitz.open(pdf_path)
+        return "\n".join(page.get_text() for page in doc)
+    except Exception as e:
+        logger.warning(f"[local_ocr] PyMuPDF text layer unavailable for {pdf_path}: {e}")
+        return ""
+
+
+# A product_name that is really a field LABEL, not a product — e.g. when a looser
+# text layer makes the line parser read "Leadtime: On Stock" as an offer and the
+# adjacent quantity as its price (Samuel review-3 §1). Used to drop such rows so a
+# degraded text layer can never emit a non-offer as a priced offer.
+_NOISE_OFFER_NAME_RE = re.compile(
+    r"^\s*(?:lead\s*time|leadtime|available|in\s+stock|on\s+stock|ex[\s-]*works?|"
+    r"incoterm|delivery|validity|packing|moq|quantity|qty|stock|cases?|bottles?|"
+    r"btls?|price|net\s*price|total|product|description|customs?|duty|t[12])\b",
+    re.IGNORECASE)
+
+
+def is_real_text_offer(o: dict) -> bool:
+    """True when a PDF-text offer names a real product (not a field label) and
+    carries a usable price. Defensive guard for the deterministic PDF path."""
+    if not isinstance(o, dict):
+        return False
+    name = str(o.get("product_name") or "").strip()
+    # At least two letters in total (so a short real brand like "J&B" survives),
+    # but not a pure number/symbol fragment.
+    if len(re.findall(r"[A-Za-z]", name)) < 2:
+        return False
+    if _NOISE_OFFER_NAME_RE.match(name):
+        return False
+    price = o.get("price_per_unit") or o.get("price_per_case") \
+        or o.get("price_per_unit_eur") or o.get("price_per_case_eur")
+    return isinstance(price, (int, float)) and price > 0
+
+
 def _table_images(pdf_path):
     import fitz
     from PIL import Image

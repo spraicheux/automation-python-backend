@@ -125,6 +125,9 @@ def test_in_flight_cap_refuses_further_calls(monkeypatch):
     import asyncio
     from core import openai_client as oc
     from core.cost_guard import AICostCapExceeded
+    # Authorise the fallback so we exercise the in-flight CAP, not the safe-default
+    # authorisation gate the choke point now applies first (Samuel review-3 §4).
+    monkeypatch.setenv("AI_FALLBACK_AUTHORISED", "1")
     monkeypatch.setenv("AI_SPEND_CAP_USD", "0.50")
     oc.usage_begin("capjob")
     try:

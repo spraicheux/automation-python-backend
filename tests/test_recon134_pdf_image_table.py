@@ -30,6 +30,15 @@ from pypdf.generic import (DictionaryObject, NameObject, NumberObject,  # noqa: 
 import core.openai_client as oc  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _authorise_ai(monkeypatch):
+    """These tests drive the LLM / completeness path with a MOCKED client, so the
+    safe-default AI gate (recon158) must be authorised for the mocked call to be
+    reached. No real spend — the client is mocked. The OCR-first tests still assert
+    the LLM is never called, which authorisation does not change."""
+    monkeypatch.setenv("AI_FALLBACK_AUTHORISED", "1")
+
+
 def _make_pdf_bytes(with_image: bool, w_px: int = 400, h_px: int = 400) -> bytes:
     """A one-page PDF; optionally with an embedded image XObject (default
     400x400 = table-sized) and no text. Pass small dims (e.g. 48x48) to simulate

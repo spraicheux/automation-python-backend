@@ -148,7 +148,11 @@ def test_normal_error_does_not_park(tmp_path):
         raise AssertionError("non-credit error wrongly treated as credits-exhausted")
 
 
-def test_extract_from_file_pdf_pages_concurrent_order_preserved(tmp_path):
+def test_extract_from_file_pdf_pages_concurrent_order_preserved(tmp_path, monkeypatch):
+    # Barcoded price list → the LLM page-batch path (what this test checks); the
+    # mocked client means no real spend, but the safe-default AI gate (recon158)
+    # must be authorised for the mocked call to be reached.
+    monkeypatch.setenv("AI_FALLBACK_AUTHORISED", "1")
     reportlab = pytest.importorskip("reportlab")  # noqa: F841
     from reportlab.pdfgen import canvas
     p = tmp_path / "offer.pdf"
