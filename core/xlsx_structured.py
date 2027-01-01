@@ -156,6 +156,12 @@ _FIELD_SYNONYMS: Dict[str, str] = {
     "vintage": "vintage", "year": "vintage",
     "brand": "brand", "maker": "brand", "marque": "brand",
     "product": "product_name", "product name": "product_name",
+    # Ellesse Beer / Branda spirits list column headers (Samuel review-3 §3):
+    # "BRAND / PRODUCT" names the product; "CL" is the bottle size; "PACKAGING"
+    # the pack; "BTL" / "BTL/CS" the bottles-per-case. "cl" and "btl" are short and
+    # generic, so they match on an EXACT header only (see _GENERIC_EXACT_ONLY).
+    "brand product": "product_name",
+    "cl": "_size", "packaging": "packaging_raw", "btl": "units_per_case",
     # "Item" is AMBIGUOUS (like "Line"): the row's REFERENCE (ticket "C01") when a
     # real product/description column is also present (Valehaven "Late additions"),
     # otherwise the product name. Weak alias resolved in _detect_header_row.
@@ -325,7 +331,7 @@ _BUYER_INPUT_RE = re.compile(r"\byour\b|\btarget\s+price\b|\bto\s+order\b|\bbid\
 # Generic short synonym keys that map ONLY on an exact header match — never via
 # the token-subset fallback, where they would hijack unrelated "* name / vol /
 # code" headers (Samuel round-11, Special Offers).
-_GENERIC_EXACT_ONLY = {"name", "vol", "code"}
+_GENERIC_EXACT_ONLY = {"name", "vol", "code", "cl", "btl"}
 
 # Two-row MERGED headers: a (header-row label, next-row sub-label) pair → field.
 # Some suppliers split the header across two rows (PREMIUM BRANDS "PRICELIST
@@ -411,6 +417,28 @@ def _match_header(norm: str, extra: Optional[Dict[str, str]] = None) -> Optional
     return None
 
 
+# A currency-per-unit PRICE header that _norm would flatten away: "€/BTL",
+# "€/CS", "EUR/CS", "EXW LOE, EUR/cs", "$ / bottle" (Samuel review-3 §3 — Ellesse
+# Beer and Branda price lists returned 0 rows because their price columns carry
+# the currency-over-basis form the synonym table and _norm could not see).
+_CUR_PER_UNIT_HDR_RE = re.compile(
+    r"(?:€|£|\$|\beur\b|\busd\b|\bgbp\b)\s*/?\s*"
+    r"(btls?|bottles?|cs|case|cartons?|unit|pcs?|pieces?)\b", re.IGNORECASE)
+
+
+def _price_header_from_raw(raw: Any) -> Optional[str]:
+    """Map a currency-over-basis price header ('€/BTL', 'EUR/cs') straight to the
+    basis'd price field. Returns None when the raw header carries no such signal,
+    so a plain count column ('BTL/CS') is never mistaken for a price."""
+    m = _CUR_PER_UNIT_HDR_RE.search(str(raw or ""))
+    if not m:
+        return None
+    basis = m.group(1).lower()
+    if basis in ("cs", "case", "carton", "cartons"):
+        return "price_per_case"
+    return "price_per_unit"
+
+
 def _detect_header_row(ws, scan: int = 12,
                        extra_synonyms: Optional[Dict[str, str]] = None
                        ) -> Optional[Tuple[int, Dict[int, str]]]:
@@ -422,7 +450,13 @@ def _detect_header_row(ws, scan: int = 12,
         colmap: Dict[int, str] = {}
         seen_fields = set()
         for c in range(1, ws.max_column + 1):
-            field = _match_header(_norm(ws.cell(row=r, column=c).value), extra_synonyms)
+            _rawhdr = ws.cell(row=r, column=c).value
+            # A currency-over-basis header ("€/BTL", "EUR/cs") is unambiguously a
+            # PRICE, so it wins over the synonym table (where a bare "btl" means a
+            # bottles-per-case count) (Samuel review-3 §3).
+            field = _price_header_from_raw(_rawhdr)
+            if not field:
+                field = _match_header(_norm(_rawhdr), extra_synonyms)
             if field and field not in ("_ignore",):
                 # First column wins a given field (avoid a stray later dup).
                 if field not in seen_fields:
@@ -593,6 +627,22 @@ def _detect_premium_multicurrency(ws, scan: int = 15
         }
         if "details" in toks and toks["details"] not in colmap:
             colmap[toks["details"]] = "notes"
+        # Availability / lead-time column: a BLANK-header column sitting right
+        # after the EUR amount, holding "stock" / "1 week" / "2 weeks" (Samuel
+        # review-3 §2: PRICELISTOFFERS.xlsx carries 346 in-stock + 401 lead-time
+        # lines here, dropped before because the column has no header). Map it to
+        # lead_time when its data cells actually carry availability tokens.
+        _avail_col = euro_amt_col + 1
+        if _avail_col <= max_col and _avail_col not in colmap:
+            _av_hits = 0
+            for rr in range(r + 1, min(r + 12, max_row) + 1):
+                _v = _norm(ws.cell(row=rr, column=_avail_col).value)
+                if _v and (_IN_STOCK_RE.search(_v) or _LEAD_DUR_RE.search(_v)):
+                    _av_hits += 1
+            if _av_hits >= 3:
+                colmap[_avail_col] = "lead_time"
+                logger.info(f"[xlsx_structured] sheet {ws.title!r}: PREMIUM BRANDS "
+                            f"availability/lead-time column at {_avail_col}")
         logger.info(f"[xlsx_structured] sheet {ws.title!r}: PREMIUM BRANDS "
                     f"multi-currency layout — EUR per-case at column {euro_amt_col}")
         return (r, colmap)
@@ -2018,6 +2068,16 @@ def extract_structured_products(file_path: str,
                         prod["custom_status"] = _tier
                     else:
                         prod.pop("custom_status", None)
+
+            # A plain availability column mapped straight to lead_time (PREMIUM
+            # BRANDS multi-currency 747-line file: "stock" / "1 week") — normalise
+            # to the same vocabulary as the fused dialect, "In stock" / "N weeks"
+            # (Samuel review-3 §2), leaving any other lead-time text untouched.
+            _lt_raw = str(prod.get("lead_time") or "").strip()
+            if _lt_raw:
+                _lead2, _ = _split_avail_customs(_lt_raw)
+                if _lead2 is not None:
+                    prod["lead_time"] = _lead2
 
             # ── Volume from the product name (no dedicated Size column) ─────
             # The EU wholesale template puts the size in the Line ("… 100ml").
